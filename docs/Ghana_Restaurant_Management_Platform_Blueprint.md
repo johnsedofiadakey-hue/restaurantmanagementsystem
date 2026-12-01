@@ -452,7 +452,7 @@ Pay-at-counter pickup orders create kitchen station tickets and waiter alerts on
 
 ## 21. Current build status — bill sharing
 
-The guest flow supports equal or custom-amount shares for one unpaid dine-in order, with 2–10 named participants. The server validates the amounts against the order total and creates random, hashed bearer-token links for each participant. Each participant pays their allocated amount through Ghana Mobile Money on Paystack. Signed webhook confirmations update each share and the parent order’s partial or full paid amount; the waiter queue is alerted when all shares are paid. Each participant can opt into an SMS payment receipt.
+The guest flow supports equal or custom-amount shares for one unpaid dine-in order, with 2–10 named participants. The server validates the amounts against the order total and creates random, hashed bearer-token links for each participant. The organizer can open a prefilled WhatsApp chat to each participant or copy that person’s secure link. The organizer still confirms sending each WhatsApp message; the platform does not message guests automatically. Each participant opens their own link without signing into Kora Table, then pays their allocated amount through Ghana Mobile Money on Paystack using the participant phone and email entered by the organizer. Signed webhook confirmations update each share and the parent order’s partial or full paid amount; the waiter queue is alerted when all shares are paid. Each participant can opt into an SMS payment receipt.
 
 This first slice does not yet combine multiple orders in one table session, allocate selected menu items, or let staff record an individual share as cash. Those require the guest-session and cashier workflows to be built.
 
