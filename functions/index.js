@@ -400,7 +400,70 @@ exports.submitGuestOrder = onCall({ region: REGION, maxInstances: 40 }, async re
     if (smsOptIn) batch.create(branchRef(resolved.token.tenantId, resolved.token.branchId).collection('smsOutbox').doc(`${orderId}_received`), { phone, message: `Hi ${guestName}, we received order ${orderNumber} at ${resolved.restaurant.name}. Total: GH₵ ${(totalPesewas/100).toFixed(2)}.`, status: 'queued', purpose: 'ORDER_RECEIVED', createdAt: admin.firestore.FieldValue.serverTimestamp() });
   }
   await batch.commit();
-  return { orderId, orderNumber, totalPesewas, currency: 'GHS', paymentMethod, status };
+  return { orderId, orderNumber, totalPesewas, currency: 'GHS', paymentMethod, status, guestName, phone, email };
+});
+
+exports.createBillShares = onCall({ region: REGION, maxInstances: 20 }, async request => {
+  const resolved = await resolveGuestTable(request.data?.tableToken);
+  const orderId = safeId(request.data?.orderId, 'Order ID');
+  const mode = request.data?.mode;
+  const allocations = request.data?.participants;
+  if (!['EQUAL', 'CUSTOM'].includes(mode) || !Array.isArray(allocations) || allocations.length < 2 || allocations.length > 10) throw new HttpsError('invalid-argument', 'Split the bill between 2 and 10 people.');
+  const normalized = allocations.map(person => ({
+    guestName: cleanText(person?.guestName, 'Participant name', 80),
+    phone: cleanText(person?.phone, 'Participant phone', 20).replace(/[\s()-]/g, ''),
+    email: cleanText(person?.email, 'Participant email', 180).toLowerCase(),
+    amountPesewas: Number(person?.amountPesewas),
+  }));
+  for (const person of normalized) {
+    if (!/^[+]?[0-9]{9,15}$/.test(person.phone) || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(person.email)) throw new HttpsError('invalid-argument', 'Each person needs a valid phone number and email for Paystack Mobile Money.');
+  }
+  const orderRef = branchRef(resolved.token.tenantId, resolved.token.branchId).collection('orders').doc(orderId);
+  const orderSnap = await orderRef.get();
+  if (!orderSnap.exists || orderSnap.get('tableId') !== resolved.table.id) throw new HttpsError('not-found', 'Order not found for this table.');
+  const totalPesewas = orderSnap.get('totalPesewas');
+  if (!Number.isSafeInteger(totalPesewas) || totalPesewas < normalized.length) throw new HttpsError('failed-precondition', 'This bill is too small to split between that many people.');
+  if (mode === 'EQUAL') {
+    const each = Math.floor(totalPesewas / normalized.length);
+    let remainder = totalPesewas - each * normalized.length;
+    normalized.forEach(person => { person.amountPesewas = each + (remainder-- > 0 ? 1 : 0); });
+  }
+  if (normalized.some(person => !Number.isSafeInteger(person.amountPesewas) || person.amountPesewas < 1) || normalized.reduce((sum, person) => sum + person.amountPesewas, 0) !== totalPesewas) throw new HttpsError('invalid-argument', 'Custom share amounts must add up exactly to the bill total.');
+  const shares = normalized.map(person => {
+    const shareId = newId();
+    const token = crypto.randomBytes(32).toString('base64url');
+    return { ...person, shareId, token, tokenHash: crypto.createHash('sha256').update(token).digest('hex') };
+  });
+  await db.runTransaction(async transaction => {
+    const fresh = await transaction.get(orderRef);
+    if (!fresh.exists || fresh.get('tableId') !== resolved.table.id || fresh.get('paymentStatus') !== 'due' || fresh.get('status') !== 'placed') throw new HttpsError('failed-precondition', 'Bill sharing is available for an unpaid dine-in order only.');
+    if (fresh.get('paymentReference') || fresh.get('splitPaidPesewas') || fresh.get('billSplitMode')) throw new HttpsError('failed-precondition', 'This order already has a payment or bill split in progress.');
+    transaction.update(orderRef, { paymentMethod: 'SPLIT', paymentStatus: 'split_pending', billSplitMode: mode, billShareCount: shares.length, splitPaidPesewas: 0, updatedAt: admin.firestore.FieldValue.serverTimestamp() });
+    for (const share of shares) {
+      transaction.create(orderRef.collection('billShares').doc(share.shareId), { guestName: share.guestName, phone: share.phone, email: share.email, amountPesewas: share.amountPesewas, paymentStatus: 'pending', status: 'pending', smsOptIn: false, createdAt: admin.firestore.FieldValue.serverTimestamp(), updatedAt: admin.firestore.FieldValue.serverTimestamp() });
+      transaction.create(db.doc(`publicBillTokens/${share.tokenHash}`), { tenantId: resolved.token.tenantId, branchId: resolved.token.branchId, orderId, shareId: share.shareId, active: true, createdAt: admin.firestore.FieldValue.serverTimestamp() });
+    }
+  });
+  return { orderId, orderNumber: orderSnap.get('orderNumber'), shares: shares.map(share => ({ guestName: share.guestName, amountPesewas: share.amountPesewas, token: share.token })) };
+});
+
+async function resolveBillToken(rawToken) {
+  if (typeof rawToken !== 'string' || rawToken.length < 32 || rawToken.length > 100) throw new HttpsError('invalid-argument', 'This bill link is invalid.');
+  const hash = crypto.createHash('sha256').update(rawToken).digest('hex');
+  const access = await db.doc(`publicBillTokens/${hash}`).get();
+  if (!access.exists || access.get('active') !== true) throw new HttpsError('not-found', 'This bill share is unavailable.');
+  const data = access.data();
+  const orderRef = branchRef(data.tenantId, data.branchId).collection('orders').doc(safeId(data.orderId, 'Order ID'));
+  const shareRef = orderRef.collection('billShares').doc(safeId(data.shareId, 'Bill share ID'));
+  const [orderSnap, shareSnap] = await Promise.all([orderRef.get(), shareRef.get()]);
+  if (!orderSnap.exists || !shareSnap.exists) throw new HttpsError('not-found', 'This bill share was not found.');
+  return { data, orderRef, shareRef, order: orderSnap.data(), share: shareSnap.data() };
+}
+
+exports.getBillShare = onCall({ region: REGION, maxInstances: 30 }, async request => {
+  const resolved = await resolveBillToken(request.data?.billToken);
+  const branch = await branchRef(resolved.data.tenantId, resolved.data.branchId).get();
+  return { restaurantName: branch.get('name') || 'Restaurant', branchName: branch.get('name') || 'Branch', orderNumber: resolved.order.orderNumber, guestName: resolved.share.guestName, amountPesewas: resolved.share.amountPesewas, paymentStatus: resolved.share.paymentStatus, status: resolved.share.status, currency: resolved.order.currency || 'GHS' };
 });
 
 exports.submitGuestServiceRequest = onCall({ region: REGION, maxInstances: 30 }, async request => {
@@ -483,6 +546,21 @@ exports.initializePaystackMomo = onCall({ region: REGION, maxInstances: 20, secr
   return { reference, status: result.data.status || 'pay_offline', message: result.data.display_text || result.message || 'Approve the prompt on your phone.' };
 });
 
+exports.initializeBillShareMomo = onCall({ region: REGION, maxInstances: 20, secrets: [PAYSTACK_SECRET_KEY] }, async request => {
+  const resolved = await resolveBillToken(request.data?.billToken);
+  if (resolved.share.paymentStatus !== 'pending' || resolved.order.paymentStatus === 'succeeded') throw new HttpsError('failed-precondition', 'This share has already been paid or is no longer payable.');
+  if (!['mtn', 'atl', 'vod'].includes(request.data?.provider || 'mtn')) throw new HttpsError('invalid-argument', 'Choose a supported Ghana Mobile Money network.');
+  const reference = `kt_${resolved.data.orderId}_${crypto.randomBytes(6).toString('hex')}`;
+  const response = await fetch('https://api.paystack.co/charge', {
+    method: 'POST', headers: { Authorization: `Bearer ${PAYSTACK_SECRET_KEY.value()}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ email: resolved.share.email, amount: resolved.share.amountPesewas, currency: 'GHS', reference, mobile_money: { phone: resolved.share.phone, provider: request.data?.provider || 'mtn' }, metadata: { orderId: resolved.data.orderId, billShareId: resolved.data.shareId, tenantId: resolved.data.tenantId, branchId: resolved.data.branchId, source: 'kora_bill_split' } }),
+  });
+  const result = await response.json();
+  if (!response.ok || !result.status) throw new HttpsError('unavailable', result.message || 'Paystack could not start the Mobile Money prompt.');
+  await resolved.shareRef.update({ paymentReference: reference, smsOptIn: request.data?.smsOptIn === true, paymentPromptStartedAt: admin.firestore.FieldValue.serverTimestamp(), updatedAt: admin.firestore.FieldValue.serverTimestamp() });
+  return { reference, status: result.data.status || 'pay_offline', message: result.data.display_text || result.message || 'Approve the prompt on your phone.' };
+});
+
 exports.paystackWebhook = onRequest({ region: REGION, maxInstances: 10, secrets: [PAYSTACK_SECRET_KEY, PAYSTACK_WEBHOOK_SECRET] }, async (req, res) => {
   if (req.method !== 'POST') return res.status(405).send('Method not allowed');
   const signature = req.get('paystack-signature') || '';
@@ -517,6 +595,21 @@ exports.paystackWebhook = onRequest({ region: REGION, maxInstances: 10, secrets:
     const orderRef = ref.collection('orders').doc(safeId(orderId, 'Order ID'));
     await db.runTransaction(async transaction => {
       const snap = await transaction.get(orderRef);
+      if (meta.billShareId) {
+        if (!snap.exists) return;
+        const shareRef = orderRef.collection('billShares').doc(safeId(meta.billShareId, 'Bill share ID'));
+        const shareSnap = await transaction.get(shareRef);
+        if (!shareSnap.exists || shareSnap.get('paymentReference') !== event.data.reference || shareSnap.get('paymentStatus') === 'succeeded') return;
+        if (Number(event.data.amount) !== shareSnap.get('amountPesewas') || event.data.currency !== 'GHS') throw new Error('Bill share amount/currency mismatch');
+        if (!['split_pending', 'partially_paid'].includes(snap.get('paymentStatus'))) return;
+        const paidTotal = Number(snap.get('splitPaidPesewas') || 0) + Number(shareSnap.get('amountPesewas'));
+        const billPaid = paidTotal >= Number(snap.get('totalPesewas'));
+        transaction.update(shareRef, { paymentStatus: 'succeeded', status: 'paid', paidAt: admin.firestore.FieldValue.serverTimestamp(), paystackTransactionId: String(event.data.id), updatedAt: admin.firestore.FieldValue.serverTimestamp() });
+        transaction.update(orderRef, { splitPaidPesewas: paidTotal, paymentStatus: billPaid ? 'succeeded' : 'partially_paid', ...(billPaid ? { paidAt: admin.firestore.FieldValue.serverTimestamp() } : {}), updatedAt: admin.firestore.FieldValue.serverTimestamp() });
+        if (billPaid) transaction.create(ref.collection('serviceRequests').doc(`${orderId}_bill_paid`), { requestType: 'BILL_PAID', note: `All shares for order ${snap.get('orderNumber')} are paid.`, guestName: snap.get('guestName') || '', tableId: snap.get('tableId') || '', tableLabel: snap.get('tableLabel') || '', status: 'new', source: 'BILL_SPLIT', orderId, createdAt: admin.firestore.FieldValue.serverTimestamp(), updatedAt: admin.firestore.FieldValue.serverTimestamp() });
+        if (shareSnap.get('smsOptIn')) transaction.create(ref.collection('smsOutbox').doc(`${orderId}_${shareRef.id}_paid`), { phone: shareSnap.get('phone'), message: `Hi ${shareSnap.get('guestName')}, your share of GH₵ ${(shareSnap.get('amountPesewas') / 100).toFixed(2)} for order ${snap.get('orderNumber')} is paid.`, status: 'queued', purpose: 'BILL_SHARE_PAID', createdAt: admin.firestore.FieldValue.serverTimestamp() });
+        return;
+      }
       if (!snap.exists || snap.get('paymentReference') !== event.data.reference) return;
       if (Number(event.data.amount) !== snap.get('totalPesewas') || event.data.currency !== 'GHS') throw new Error('Payment amount/currency mismatch');
       if (snap.get('paymentStatus') === 'succeeded') return;
