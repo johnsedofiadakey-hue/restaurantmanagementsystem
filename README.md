@@ -1,0 +1,51 @@
+# Kora Table — Restaurant Operations
+
+Kora Table is being built as a real Firebase-backed restaurant operations product for Ghana. It does not ship seeded restaurants, sample orders, or fake dashboard metrics. The app requires a Firebase project before the staff workspace can be used.
+
+## Implemented in this workspace
+
+- Firebase Authentication for restaurant owners and staff sign-in, email verification, and first-restaurant setup.
+- Tenant and branch-scoped Firestore reads. Browser writes are blocked by Firestore Security Rules; privileged changes go through authenticated Cloud Functions.
+- Live branch dashboard, floor table list, guest request queue, kitchen ticket board, menu availability and publication controls.
+- Table creation with unique opaque guest tokens. QR opens the guest menu; the same secure URL can be written to an NFC tag.
+- Guest ordering for dine-in. The backend re-reads published prices, calculates totals, saves orders, creates kitchen tickets for manual payment, and adds an alert to the waiter queue.
+- Paystack Ghana Mobile Money charge initiation. The kitchen receives a Paystack order only after a valid signed success webhook; Ghana providers are MTN (`mtn`), AirtelTigo (`atl`), and Telecel (`vod`).
+- Optional, consent-based order SMS through mNotify BMS v2.
+- A scheduled escalation job marks unanswered table requests for supervisor attention after approximately five minutes.
+
+## Not implemented yet
+
+Pickup ordering and scheduled pickup slots, split bills, per-guest multi-order sessions, customer waiting game, editable/mergeable floor-plan layout, staff invitation and roles UI, background push alerts, refunds/cancellations, and optional GRA e-VAT integration still need implementation. The current floor view supports round, square, and rectangle table records but not drag positioning or joined tables. SMS currently covers the guest order receipt only. Do not present these as finished features.
+
+## Connect a real Firebase project
+
+1. This workspace is configured for Firebase project `restaurantmanagementsyst`. Confirm that is the intended production project before deploying. Its web app configuration is already in `public/firebase-config.js`.
+2. Enable Email/Password Authentication, create Firestore in production mode, and set up Firebase Hosting and Cloud Functions.
+3. The Firebase Web App values in `public/firebase-config.js` are public. Keep Paystack and mNotify credentials in Cloud Functions secrets, never in this file.
+4. Install the Firebase CLI and authenticate it. `.firebaserc` selects `restaurantmanagementsyst` as the default project; verify the target with `firebase use` before deployment.
+5. Install the Functions packages with `npm --prefix functions install`.
+6. Add server secrets:
+
+   ```sh
+   firebase functions:secrets:set PAYSTACK_SECRET_KEY
+   firebase functions:secrets:set PAYSTACK_WEBHOOK_SECRET
+   firebase functions:secrets:set MNOTIFY_API_KEY
+   ```
+
+7. Deploy the backend, rules, indexes, and site:
+
+   ```sh
+   firebase deploy --only firestore:rules,firestore:indexes,functions,hosting
+   ```
+
+8. Add the deployed `paystackWebhook` HTTPS URL to the Paystack dashboard. Configure the current webhook signing secret and use test credentials until end-to-end payment verification is complete. `MNOTIFY_SENDER_ID` is requested as a deployment parameter and must be an approved sender ID (maximum 11 characters).
+9. Create an owner account in the app. Verify its email, sign in, create the actual restaurant workspace, add tables and real menu items, publish each item, then publish the guest menu.
+10. Run a staff/guest walkthrough with Paystack test mode and a test mNotify message before switching any provider to live mode.
+
+Cloud Functions, scheduled escalation, Paystack, and mNotify need a correctly configured Firebase/Google Cloud billing project. No Firebase credentials, Paystack keys, mNotify key, or provider deployment are present in this workspace.
+
+## Local development
+
+The client is a static web app using the Firebase modular browser SDK. Serve `public/` with any local web server, and add the local origin to Firebase Authentication authorized domains. The callable backend requires Functions deployment or Firebase emulators; the UI will not create local fake data when those services are unavailable.
+
+`firebase.json` targets Cloud Functions Node.js 22 and Functions in `europe-west4`. Confirm the selected Firebase project before any deployment.
