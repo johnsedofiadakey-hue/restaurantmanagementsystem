@@ -3,8 +3,10 @@ import { hasFirebaseConfig, command } from './firebase-client.js';
 const app = document.querySelector('#app');
 const token = new URLSearchParams(location.search).get('table') || '';
 const pickupSlug = new URLSearchParams(location.search).get('pickup') || '';
+const billToken = new URLSearchParams(location.search).get('bill') || '';
 const isPickup = Boolean(pickupSlug);
-const state = { menu: null, cart: new Map(), category: 'All', busy: false, order: null, requestBusy: false, error: '', timer: null, pickupMode: 'ASAP', pickupSlotId: '' };
+const isBillShare = Boolean(billToken);
+const state = { menu: null, bill: null, cart: new Map(), category: 'All', busy: false, order: null, requestBusy: false, error: '', timer: null, pickupMode: 'ASAP', pickupSlotId: '', splitOpen: false, splitMode: 'EQUAL', splitCount: 2, splitShares: null, copiedBillToken: '' };
 const escape = value => String(value ?? '').replace(/[&<>"']/g, ch => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch]));
 const money = value => `GH₵ ${(Number(value || 0) / 100).toLocaleString('en-GH', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 const cartRows = () => [...state.cart.entries()].map(([id, quantity]) => ({ item: state.menu?.menuItems.find(row => row.id === id), quantity })).filter(row => row.item);
@@ -15,10 +17,12 @@ function render() {
     app.innerHTML = `<main class="guest-page"><section class="guest-empty"><span class="guest-brand">kora<span>table</span></span><h1>Restaurant ordering is not connected yet</h1><p>The restaurant needs to connect its live Firebase workspace before guests can place an order.</p></section></main>`;
     return;
   }
-  if (state.error && !state.menu) {
+  if (isBillShare && !state.bill && !state.error) { app.innerHTML = `<main class="guest-page"><section class="guest-empty"><span class="guest-brand">kora<span>table</span></span><p>Loading your bill share…</p></section></main>`; return; }
+  if (state.error && !state.menu && !state.bill) {
     app.innerHTML = `<main class="guest-page"><section class="guest-empty"><span class="guest-brand">kora<span>table</span></span><h1>We couldn’t load this menu</h1><p>${escape(state.error)}</p><button class="guest-button" data-guest="reload">Try again</button></section></main>`;
     return;
   }
+  if (isBillShare) { app.innerHTML = renderBillShare(); return; }
   const categories = ['All', ...new Set((state.menu?.menuItems || []).map(item => item.category).filter(Boolean))];
   const items = (state.menu?.menuItems || []).filter(item => state.category === 'All' || item.category === state.category);
   app.innerHTML = `<main class="guest-page"><header class="guest-header"><div class="guest-brand">kora<span>table</span></div><span class="guest-table">${escape(isPickup ? 'Pickup order' : state.menu?.table.label ? `Table ${state.menu.table.label}` : 'Restaurant menu')}</span></header><section class="guest-welcome"><span class="guest-eyebrow">${escape(state.menu?.branchName || 'Restaurant')}</span><h1>${escape(state.menu?.restaurantName || 'Menu')}</h1><p>${isPickup ? 'Choose your meal and pickup time. Your order goes straight to the kitchen.' : 'Browse the menu and send your order straight to the restaurant team.'}</p></section>${state.error ? `<div class="guest-inline-error">${escape(state.error)}</div>` : ''}
@@ -26,22 +30,35 @@ function render() {
     <nav class="guest-categories">${categories.map(category => `<button class="${state.category===category?'selected':''}" data-category="${escape(category)}">${escape(category)}</button>`).join('')}</nav>
     <section class="guest-menu">${items.length ? items.map(item => `<article class="guest-item">${item.imageUrl ? `<img src="${escape(item.imageUrl)}" alt="${escape(item.name)}" loading="lazy" />` : `<div class="guest-item-placeholder">${escape(item.name.slice(0,1))}</div>`}<div class="guest-item-copy"><span>${escape(item.category || 'Menu')}</span><h2>${escape(item.name)}</h2>${item.description?`<p>${escape(item.description)}</p>`:''}<strong>${money(item.pricePesewas)}</strong></div><div class="guest-quantity">${state.cart.has(item.id)?`<button data-cart="minus" data-item="${escape(item.id)}" aria-label="Remove one">−</button><b>${state.cart.get(item.id)}</b>`:''}<button data-cart="plus" data-item="${escape(item.id)}" aria-label="Add ${escape(item.name)}">+</button></div></article>`).join('') : `<div class="guest-empty"><h2>Menu is being updated</h2><p>There are no published items in this category yet. Ask a team member for help.</p></div>`}</section>
     ${cartRows().length ? `<aside class="guest-cart"><div><strong>${cartRows().reduce((sum,row)=>sum+row.quantity,0)} items</strong><small>${money(total())}</small></div><button class="guest-button" data-guest="checkout">Review order</button></aside>` : ''}`}
-    <footer class="guest-footer">Powered by Kora Table · GH₵ · Ghana</footer></main>${state.checkoutOpen ? renderCheckout() : ''}`;
+    <footer class="guest-footer">Powered by Kora Table · GH₵ · Ghana</footer></main>${state.checkoutOpen ? renderCheckout() : ''}${state.splitOpen ? renderSplitDialog() : ''}`;
 }
 function renderCheckout() {
   const slots = state.menu?.pickup?.slots || [];
   const selected = slots.find(slot => slot.id === state.pickupSlotId) || slots[0];
   const schedule = isPickup ? `<fieldset><legend>Pickup time</legend>${state.menu?.pickup?.asapEnabled ? `<label class="guest-radio"><input type="radio" name="pickupMode" value="ASAP" ${state.pickupMode==='ASAP'?'checked':''}/> ASAP · next available${selected?` (${new Date(selected.startsAt).toLocaleTimeString('en-GH',{hour:'numeric',minute:'2-digit',timeZone:'Africa/Accra'})})`:''}</label>`:''}${state.menu?.pickup?.scheduledEnabled ? `<label class="guest-radio"><input type="radio" name="pickupMode" value="SCHEDULED" ${state.pickupMode==='SCHEDULED'?'checked':''}/> Schedule a pickup</label><select name="slotId" ${state.pickupMode!=='SCHEDULED'?'disabled':''}>${slots.map(slot=>`<option value="${escape(slot.id)}" ${slot.id===(state.pickupSlotId||slots[0]?.id)?'selected':''}>${new Date(slot.startsAt).toLocaleString('en-GH',{weekday:'short',month:'short',day:'numeric',hour:'numeric',minute:'2-digit',timeZone:'Africa/Accra'})} · ${slot.remaining} left</option>`).join('')}</select>`:''}</fieldset>` : '';
-  return `<div class="guest-modal-backdrop"><section class="guest-checkout"><button class="guest-close" data-guest="close">×</button><span class="guest-eyebrow">YOUR ORDER</span><h2>Review and send</h2><div class="guest-checkout-lines">${cartRows().map(row=>`<div><span>${row.quantity} × ${escape(row.item.name)}</span><strong>${money(row.quantity*row.item.pricePesewas)}</strong></div>`).join('')}</div><div class="guest-total"><span>Total</span><strong>${money(total())}</strong></div>${state.error?`<div class="guest-inline-error">${escape(state.error)}</div>`:''}<form data-guest-form="order">${schedule}<label>Your name<input name="guestName" autocomplete="name" required maxlength="80" placeholder="Name for the order" /></label><label>Mobile number<input name="phone" type="tel" inputmode="tel" autocomplete="tel" required placeholder="e.g. 024 000 0000" /></label><label>Email for Paystack receipt <span>Required for Mobile Money</span><input name="email" type="email" autocomplete="email" required placeholder="you@example.com" /></label><label>Note for the kitchen <span>Optional</span><textarea name="note" maxlength="400" placeholder="Allergies or preparation requests"></textarea></label><fieldset><legend>Payment</legend><label class="guest-radio"><input type="radio" name="paymentMethod" value="MOMO" checked /> Pay with Paystack Mobile Money</label><label class="guest-radio"><input type="radio" name="paymentMethod" value="CASH" /> Pay manually at the counter</label></fieldset><label>Mobile Money network<select name="provider"><option value="mtn">MTN Mobile Money</option><option value="vod">Telecel Cash</option><option value="atl">AirtelTigo Money</option></select></label><label class="guest-consent"><input type="checkbox" name="smsOptIn" /> I agree to receive SMS updates about this order. Message and data rates may apply.</label><button class="guest-button guest-submit" type="submit" ${state.busy?'disabled':''}>${state.busy?'Sending order…':'Place order · '+money(total())}</button><p class="guest-legal">Paystack sends an approval prompt to your phone. The order reaches the kitchen after payment is verified.</p></form></section></div>`;
+  return `<div class="guest-modal-backdrop"><section class="guest-checkout"><button class="guest-close" data-guest="close">×</button><span class="guest-eyebrow">YOUR ORDER</span><h2>Review and send</h2><div class="guest-checkout-lines">${cartRows().map(row=>`<div><span>${row.quantity} × ${escape(row.item.name)}</span><strong>${money(row.quantity*row.item.pricePesewas)}</strong></div>`).join('')}</div><div class="guest-total"><span>Total</span><strong>${money(total())}</strong></div>${state.error?`<div class="guest-inline-error">${escape(state.error)}</div>`:''}<form data-guest-form="order">${schedule}<label>Your name<input name="guestName" autocomplete="name" required maxlength="80" placeholder="Name for the order" /></label><label>Mobile number<input name="phone" type="tel" inputmode="tel" autocomplete="tel" required placeholder="e.g. 024 000 0000" /></label><label>Email for Paystack receipt <span>Required for Mobile Money</span><input name="email" type="email" autocomplete="email" required placeholder="you@example.com" /></label><label>Note for the kitchen <span>Optional</span><textarea name="note" maxlength="400" placeholder="Allergies or preparation requests"></textarea></label><fieldset><legend>Payment</legend><label class="guest-radio"><input type="radio" name="paymentMethod" value="MOMO" checked /> Pay with Paystack Mobile Money</label><label class="guest-radio"><input type="radio" name="paymentMethod" value="CASH" /> Pay manually at the counter</label></fieldset>${!isPickup?'<p class="guest-legal">To split this dine-in bill, choose pay manually. You can create share links after the order is placed.</p>':''}<label>Mobile Money network<select name="provider"><option value="mtn">MTN Mobile Money</option><option value="vod">Telecel Cash</option><option value="atl">AirtelTigo Money</option></select></label><label class="guest-consent"><input type="checkbox" name="smsOptIn" /> I agree to receive SMS updates about this order. Message and data rates may apply.</label><button class="guest-button guest-submit" type="submit" ${state.busy?'disabled':''}>${state.busy?'Sending order…':'Place order · '+money(total())}</button><p class="guest-legal">Paystack sends an approval prompt to your phone. The order reaches the kitchen after payment is verified.</p></form></section></div>`;
 }
 function renderOrder() {
   const order = state.order;
   const paid = order.paymentStatus === 'succeeded' || order.paymentStatus === 'due';
+  const splitPending = ['split_pending','partially_paid'].includes(order.paymentStatus);
   const pickupTime = order.pickupAt ? new Date(order.pickupAt).toLocaleString('en-GH',{weekday:'short',month:'short',day:'numeric',hour:'numeric',minute:'2-digit',timeZone:'Africa/Accra'}) : '';
-  return `<section class="guest-order-status"><span class="guest-eyebrow">${paid?'ORDER RECEIVED':'PAYMENT STATUS'}</span><h2>${escape(order.orderNumber || 'Your order')}</h2><p>${paid?'The restaurant has received your order. Keep this screen open for updates.':escape(order.paymentPromptText || 'Approve the Mobile Money prompt on your phone. We’re checking the payment status.')}</p>${isPickup&&pickupTime?`<p><strong>Pickup time:</strong> ${escape(pickupTime)}</p>`:''}<div class="guest-order-total"><span>${escape(order.status || 'pending_payment').replaceAll('_',' ')}</span><strong>${money(order.totalPesewas)}</strong></div>${!paid?`<button class="guest-button" data-guest="check-status">Check payment status</button>`:''}<button class="guest-text-button" data-guest="new-order">Back to menu</button></section>`;
+  return `<section class="guest-order-status"><span class="guest-eyebrow">${paid?'ORDER RECEIVED':splitPending?'BILL SPLIT':'PAYMENT STATUS'}</span><h2>${escape(order.orderNumber || 'Your order')}</h2><p>${paid?'The restaurant has received your order. Keep this screen open for updates.':splitPending?'Share the payment links with your group. Each person can approve their own MoMo prompt.':escape(order.paymentPromptText || 'Approve the Mobile Money prompt on your phone. We’re checking the payment status.')}</p>${isPickup&&pickupTime?`<p><strong>Pickup time:</strong> ${escape(pickupTime)}</p>`:''}<div class="guest-order-total"><span>${escape(order.status || 'pending_payment').replaceAll('_',' ')}</span><strong>${money(order.totalPesewas)}</strong></div>${!paid&&!splitPending?`<button class="guest-button" data-guest="check-status">Check payment status</button>`:''}${!isPickup&&order.paymentStatus==='due'?`<button class="guest-button" data-guest="open-split">Split this bill</button>`:''}<button class="guest-text-button" data-guest="new-order">Back to menu</button></section>`;
+}
+function renderSplitDialog() {
+  if (state.splitShares) return `<div class="guest-modal-backdrop"><section class="guest-checkout"><button class="guest-close" data-guest="close-split">×</button><span class="guest-eyebrow">BILL SPLIT CREATED</span><h2>Share the payment links</h2><p>Each person opens their secure link and pays their share with Paystack Mobile Money.</p>${state.splitShares.map((share,index)=>`<div class="bill-share-link"><div><strong>${escape(share.guestName)} · ${money(share.amountPesewas)}</strong><small>Order ${escape(state.order?.orderNumber||'')}</small></div><button class="secondary-button" data-copy-bill="${escape(share.token)}">${state.copiedBillToken===share.token?'Copied':'Copy link '+(index+1)}</button></div>`).join('')}<button class="guest-text-button" data-guest="close-split">Done</button></section></div>`;
+  const fields = Array.from({length:state.splitCount},(_,index)=>`<fieldset class="bill-person"><legend>Person ${index+1}</legend><label>Name<input name="guestName${index}" required maxlength="80" value="${index===0?escape(state.order?.guestName||''):''}" placeholder="Name" /></label><label>Phone<input name="phone${index}" required type="tel" inputmode="tel" value="${index===0?escape(state.order?.phone||''):''}" placeholder="024 000 0000" /></label><label>Email<input name="email${index}" required type="email" value="${index===0?escape(state.order?.email||''):''}" placeholder="you@example.com" /></label>${state.splitMode==='CUSTOM'?`<label>Share amount (GH₵)<input name="amount${index}" required type="number" min="0.01" step="0.01" placeholder="0.00" /></label>`:''}</fieldset>`).join('');
+  return `<div class="guest-modal-backdrop"><section class="guest-checkout"><button class="guest-close" data-guest="close-split">×</button><span class="guest-eyebrow">SPLIT ORDER ${escape(state.order?.orderNumber||'')}</span><h2>${money(state.order?.totalPesewas)} bill</h2>${state.error?`<div class="guest-inline-error">${escape(state.error)}</div>`:''}<form data-bill-split-form><label>Split style<select name="mode"><option value="EQUAL" ${state.splitMode==='EQUAL'?'selected':''}>Split equally</option><option value="CUSTOM" ${state.splitMode==='CUSTOM'?'selected':''}>Set each share amount</option></select></label><label>Number of people<select name="count">${Array.from({length:9},(_,i)=>i+2).map(n=>`<option value="${n}" ${n===state.splitCount?'selected':''}>${n} people</option>`).join('')}</select></label>${fields}<button class="guest-button guest-submit" type="submit" ${state.busy?'disabled':''}>${state.busy?'Creating share links…':'Create bill links'}</button><p class="guest-legal">Equal amounts are calculated by the server. Custom amounts must total exactly ${money(state.order?.totalPesewas)}. Each person pays by Ghana Mobile Money.</p></form></section></div>`;
+}
+function renderBillShare() {
+  const bill = state.bill;
+  const paid = bill.paymentStatus === 'succeeded';
+  return `<main class="guest-page"><header class="guest-header"><div class="guest-brand">kora<span>table</span></div><span class="guest-table">Bill share</span></header><section class="guest-welcome"><span class="guest-eyebrow">${escape(bill.restaurantName||'Restaurant')}</span><h1>Pay your share</h1><p>Order ${escape(bill.orderNumber||'')}</p></section><section class="guest-order-status"><span class="guest-eyebrow">${paid?'PAYMENT COMPLETE':'YOUR SHARE'}</span><h2>${escape(bill.guestName)}</h2><div class="guest-order-total"><span>${paid?'Paid':'Amount due'}</span><strong>${money(bill.amountPesewas)}</strong></div>${paid?'<p>Your payment is confirmed. The restaurant has the payment update.</p>':`<form data-bill-share-form><label>Mobile Money network<select name="provider"><option value="mtn">MTN Mobile Money</option><option value="vod">Telecel Cash</option><option value="atl">AirtelTigo Money</option></select></label><label class="guest-consent"><input type="checkbox" name="smsOptIn" /> Send me an SMS receipt for this payment.</label><button class="guest-button guest-submit" type="submit" ${state.busy?'disabled':''}>${state.busy?'Starting payment…':'Pay '+money(bill.amountPesewas)+' with MoMo'}</button><p class="guest-legal">An approval prompt will be sent to the phone number assigned to this share. Confirm the amount before approving.</p></form>`}${state.error?`<div class="guest-inline-error">${escape(state.error)}</div>`:''}${state.paymentPromptText?`<p>${escape(state.paymentPromptText)}</p>`:''}</section><footer class="guest-footer">Powered by Kora Table · Paystack Ghana</footer></main>`;
 }
 async function loadMenu() {
-  if (isPickup) {
+  if (isBillShare) {
+    state.bill = await command('getBillShare', { billToken });
+  } else if (isPickup) {
     if (!pickupSlug) throw new Error('This pickup link is incomplete.');
     state.menu = await command('getPickupMenu', { slug: pickupSlug });
     if (state.menu.pickup?.asapEnabled === false) state.pickupMode = 'SCHEDULED';
@@ -62,6 +79,29 @@ async function checkStatus() {
   render();
 }
 app.addEventListener('submit', async event => {
+  const shareForm = event.target.closest('[data-bill-share-form]');
+  if (shareForm) {
+    event.preventDefault(); state.busy = true; state.error = ''; render();
+    const data = Object.fromEntries(new FormData(shareForm).entries());
+    try {
+      const payment = await command('initializeBillShareMomo', { billToken, provider: data.provider, smsOptIn: data.smsOptIn === 'on' });
+      state.paymentPromptText = payment.message || 'Approve the Mobile Money prompt on your phone.';
+      state.busy = false; render();
+      state.timer = setInterval(async () => { try { state.bill = await command('getBillShare', { billToken }); render(); if (state.bill.paymentStatus === 'succeeded') clearInterval(state.timer); } catch {} }, 6000);
+    } catch (error) { state.busy = false; state.error = error.message || 'Could not start payment.'; render(); }
+    return;
+  }
+  const splitForm = event.target.closest('[data-bill-split-form]');
+  if (splitForm) {
+    event.preventDefault(); state.busy = true; state.error = ''; render();
+    const data = Object.fromEntries(new FormData(splitForm).entries());
+    try {
+      const participants = Array.from({length:state.splitCount},(_,index)=>({guestName:data[`guestName${index}`],phone:data[`phone${index}`],email:data[`email${index}`],...(data.mode==='CUSTOM'?{amountPesewas:Math.round(Number(data[`amount${index}`])*100)}:{})}));
+      const result = await command('createBillShares', { tableToken: token, orderId: state.order.orderId, mode: data.mode, participants });
+      state.splitShares = result.shares; state.order.paymentStatus = 'split_pending'; state.busy = false; render();
+    } catch (error) { state.busy = false; state.error = error.message || 'Could not create bill shares.'; render(); }
+    return;
+  }
   const form = event.target.closest('[data-guest-form="order"]');
   if (!form) return;
   event.preventDefault();
@@ -82,6 +122,8 @@ app.addEventListener('submit', async event => {
   } catch (error) { state.busy = false; state.error = error.message || 'We could not send your order.'; render(); }
 });
 app.addEventListener('change', event => {
+  if (event.target?.name === 'mode' && event.target.form?.matches('[data-bill-split-form]')) { state.splitMode = event.target.value; render(); return; }
+  if (event.target?.name === 'count' && event.target.form?.matches('[data-bill-split-form]')) { state.splitCount = Number(event.target.value); render(); return; }
   if (event.target?.name === 'pickupMode') { state.pickupMode = event.target.value; render(); return; }
   if (event.target?.name === 'slotId') { state.pickupSlotId = event.target.value; return; }
   if (event.target?.name !== 'paymentMethod') return;
@@ -92,6 +134,8 @@ app.addEventListener('change', event => {
   if (provider) provider.disabled = event.target.value !== 'MOMO';
 });
 app.addEventListener('click', async event => {
+  const copyBill = event.target.closest('[data-copy-bill]');
+  if (copyBill) { try { await navigator.clipboard.writeText(`${location.origin}/?bill=${encodeURIComponent(copyBill.dataset.copyBill)}`); state.copiedBillToken=copyBill.dataset.copyBill; render(); } catch { state.error='Could not copy the link. Try again or copy it from the browser address bar.'; render(); } return; }
   const category = event.target.closest('[data-category]');
   if (category) { state.category = category.dataset.category; render(); return; }
   const cart = event.target.closest('[data-cart]');
@@ -99,6 +143,8 @@ app.addEventListener('click', async event => {
   const request = event.target.closest('[data-request]');
   if (request) { state.requestBusy=true; render(); try { await command('submitGuestServiceRequest',{tableToken:token,requestType:request.dataset.request}); state.error='Your request was sent to the restaurant team.'; } catch(error){state.error=error.message||'Request could not be sent.';} state.requestBusy=false;render();return; }
   const action = event.target.closest('[data-guest]')?.dataset.guest;
+  if (action==='open-split') {state.splitOpen=true;state.splitShares=null;state.splitMode='EQUAL';state.splitCount=2;state.copiedBillToken='';state.error='';render();}
+  if (action==='close-split') {state.splitOpen=false;state.splitShares=null;state.error='';render();}
   if (action==='checkout') {state.checkoutOpen=true;state.error='';render();}
   if (action==='close') {state.checkoutOpen=false;state.error='';render();}
   if (action==='reload') {state.error='';render();loadMenu().catch(error=>{state.error=error.message;render();});}
