@@ -13,13 +13,14 @@ Kora Table is being built as a real Firebase-backed restaurant operations produc
 - Pickup checkout supports Paystack Mobile Money or pay-at-counter. Payment-authorized orders route to kitchen stations and the waiter alert queue; opt-in order SMS uses mNotify. Unpaid MoMo pickup reservations expire after ten minutes and release slot capacity.
 - Dine-in bill sharing for unpaid orders: equal splits or custom participant amounts, secure share links, individual Paystack MoMo payments, aggregate partial/full payment status, and an alert when every share is paid.
 - Named dine-in guest sessions use an opaque, hashed session token. A guest’s later orders are recorded against the same session and marked as add-ons; the guest can review their own orders and call a waiter by their session name.
+- Optional Plate Match memory game on the guest order screen while waiting. Personal best is stored locally for that session/order; the game has no prizes or impact on the bill.
 - Paystack Ghana Mobile Money charge initiation. The kitchen receives a Paystack order only after a valid signed success webhook; Ghana providers are MTN (`mtn`), AirtelTigo (`atl`), and Telecel (`vod`).
 - Optional, consent-based order SMS through mNotify BMS v2.
 - A scheduled escalation job marks unanswered table requests for supervisor attention after approximately five minutes.
 
 ## Not implemented yet
 
-Splitting across multiple orders or by selecting specific items, guest-session closure and staff session controls, customer waiting game, editable/mergeable floor-plan layout, staff invitation and roles UI, background push alerts, refunds/cancellations, and optional GRA e-VAT integration still need implementation. Bill shares currently require an unpaid dine-in order and each participant pays by Paystack MoMo; cashier-recorded cash shares are not enabled. The current floor view supports round, square, and rectangle table records but not drag positioning or joined tables. SMS covers opted-in order and bill-share receipts; pickup-ready notifications are not implemented. Capacity and pickup settings need venue-specific configuration before a live pilot.
+Splitting across multiple orders or by selecting specific items, guest-session closure and staff session controls, editable/mergeable floor-plan layout, staff invitation and roles UI, background push alerts, refunds/cancellations, and optional GRA e-VAT integration still need implementation. Bill shares currently require an unpaid dine-in order and each participant pays by Paystack MoMo; cashier-recorded cash shares are not enabled. The current floor view supports round, square, and rectangle table records but not drag positioning or joined tables. SMS covers opted-in order and bill-share receipts; pickup-ready notifications are not implemented. Capacity and pickup settings need venue-specific configuration before a live pilot.
 
 ## Connect a real Firebase project
 
