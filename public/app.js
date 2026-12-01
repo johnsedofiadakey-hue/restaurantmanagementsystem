@@ -83,7 +83,7 @@ function pageHeader(title, subtitle, actions = '') {
 function liveEmpty(title, copy, action = '') { return `<div class="live-empty"><div class="empty-live-icon">${icon('grid', 20)}</div><strong>${esc(title)}</strong><p>${esc(copy)}</p>${action}</div>`; }
 function renderRequests() {
   const requests = state.serviceRequests.filter(row => ['new', 'acknowledged', 'in_progress', 'escalated'].includes(row.status));
-  return `<section class="panel"><div class="panel-head"><div><h2>Guest requests & order alerts</h2><p>Live table requests, new orders, and escalations for this branch.</p></div><span class="live-label"><i></i>Firestore live</span></div>${requests.length ? `<div class="request-list">${requests.map(row => `<article class="request-card ${['new','escalated'].includes(row.status) ? 'request-unseen' : ''}"><div class="request-avatar">${esc((row.guestName || 'G').slice(0,1))}</div><div class="request-body"><div class="request-title"><strong>${esc(row.guestName || (row.requestType==='NEW_ORDER'?'New order':'Guest'))}</strong><span>Table ${esc(row.tableLabel || '—')}</span></div><div class="request-text">${esc(row.note || row.requestType || 'Service request')}</div><div class="request-meta">${icon('clock', 12)} ${dateAge(row.createdAt)} · ${esc(row.requestType || 'Request')}</div></div><div class="request-action">${['new','escalated'].includes(row.status) ? `<button class="ack-button" data-ack="${esc(row.id)}">${icon('check', 14)} ${row.status==='escalated'?'Take over':'Seen'}</button>` : statusPill(row.status, row.status === 'acknowledged' ? 'Seen' : 'In progress')}</div></article>`).join('')}</div>` : liveEmpty('No open guest requests', 'New calls, paid orders, and requests will appear here when guests send them.')}</section>`;
+  return `<section class="panel"><div class="panel-head"><div><h2>Guest requests & order alerts</h2><p>Live table requests, new orders, and escalations for this branch.</p></div><span class="live-label"><i></i>Firestore live</span></div>${requests.length ? `<div class="request-list">${requests.map(row => `<article class="request-card ${['new','escalated'].includes(row.status) ? 'request-unseen' : ''}"><div class="request-avatar">${esc((row.guestName || 'G').slice(0,1))}</div><div class="request-body"><div class="request-title"><strong>${esc(row.guestName || (row.requestType==='NEW_ORDER'?'New order':'Guest'))}</strong><span>${row.pickupNumber?`Pickup ${esc(row.pickupNumber)}`:`Table ${esc(row.tableLabel || '—')}`}</span></div><div class="request-text">${esc(row.note || row.requestType || 'Service request')}</div><div class="request-meta">${icon('clock', 12)} ${dateAge(row.createdAt)} · ${esc(row.requestType || 'Request')}</div></div><div class="request-action">${['new','escalated'].includes(row.status) ? `<button class="ack-button" data-ack="${esc(row.id)}">${icon('check', 14)} ${row.status==='escalated'?'Take over':'Seen'}</button>` : statusPill(row.status, row.status === 'acknowledged' ? 'Seen' : 'In progress')}</div></article>`).join('')}</div>` : liveEmpty('No open guest requests', 'New calls, paid orders, and requests will appear here when guests send them.')}</section>`;
 }
 function renderOverview() {
   const sales = state.orders.filter(row => row.paymentStatus === 'succeeded' || row.paymentStatus === 'paid').reduce((sum, row) => sum + Number(row.totalPesewas || 0), 0);
@@ -102,7 +102,178 @@ function tableTile(table) {
 }
 function renderFloor() {
   const actions = `<button class="primary-button" data-action="add-table">${icon('plus',15)} Add table</button>`;
-  return `${pageHeader('Floor & tables', 'Manage physical tables and active service sessions.', actions)}<div class="floor-toolbar"><div class="area-tabs">${[...new Set(state.tables.map(row=>row.area).filter(Boolean))].map((area,index)=>`<button class="area-tab ${index===0?'selected':''}" data-area="${esc(area)}">${esc(area)} <span>${state.tables.filter(row=>row.area===area).length}</span></button>`).join('') || '<span class="muted-label">No areas configured</span>'}</div><div class="floor-toolbar-right"><span class="live-label"><i></i>Firestore live</span><span class="toolbar-divider"></span><span class="sound-toggle">${icon('bell',14)} Waiter alert sound <button class="switch ${state.soundEnabled?'on':''}" data-action="toggle-sound"><i></i></button></span></div></div><div class="floor-workspace"><section class="panel floor-canvas-panel"><div class="floor-canvas-title"><div><h2>${esc(state.branch?.name || 'Dining area')}</h2><p>Select a table to view current service state.</p></div></div>${state.tables.length ? `<div class="floor-canvas"><div class="canvas-tables">${state.tables.map((row,index)=>`<div class="canvas-table-wrap">…5713 tokens truncated…t.closest('[data-ticket-status]');if(ticket){try{await command('updateKitchenTicket',{tenantId:state.tenantId,branchId:state.branchId,ticketId:ticket.dataset.ticketStatus,status:ticket.dataset.next});toast('Kitchen ticket updated.');}catch(error){toast(error.message||'Unable to update ticket.',true);}return;}
+  return `${pageHeader('Floor & tables', 'Manage physical tables and active service sessions.', actions)}<div class="floor-toolbar"><div class="area-tabs">${[...new Set(state.tables.map(row=>row.area).filter(Boolean))].map((area,index)=>`<button class="area-tab ${index===0?'selected':''}" data-area="${esc(area)}">${esc(area)} <span>${state.tables.filter(row=>row.area===area).length}</span></button>`).join('') || '<span class="muted-label">No areas configured</span>'}</div><div class="floor-toolbar-right"><span class="live-label"><i></i>Firestore live</span><span class="toolbar-divider"></span><span class="sound-toggle">${icon('bell',14)} Waiter alert sound <button class="switch ${state.soundEnabled?'on':''}" data-action="toggle-sound"><i></i></button></span></div></div><div class="floor-workspace"><section class="panel floor-canvas-panel"><div class="floor-canvas-title"><div><h2>${esc(state.branch?.name || 'Dining area')}</h2><p>Select a table to view current service state.</p></div></div>${state.tables.length ? `<div class="floor-canvas"><div class="canvas-tables">${state.tables.map((row,index)=>`<div class="canvas-table-wrap">${tableTile(row)}<span class="table-caption">${esc(row.area||'')}</span></div>`).join('')}</div></div>` : liveEmpty('Floor plan is empty', 'Create tables for this branch. Shapes, positions, and joined table groups are stored in Firestore.', '<button class="primary-button" data-action="add-table">Create a table</button>')}</section><aside class="floor-side">${renderRequests()}</aside></div>`;
+}
+function renderOrdersTable(rows) {
+  return `<section class="panel recent-panel"><div class="panel-head"><div><h2>Orders</h2><p>Orders persisted in this branch.</p></div><button class="text-action" data-nav="orders">View all ${icon('arrow',14)}</button></div>${rows.length ? `<div class="table-wrap"><table class="orders-table"><thead><tr><th>ORDER</th><th>GUEST / TABLE</th><th>FULFILMENT</th><th>STATUS</th><th class="align-right">TOTAL</th></tr></thead><tbody>${rows.map(order=>`<tr><td><strong class="order-id">${esc(order.orderNumber || order.id)}</strong><small>${dateTime(order.createdAt)}</small></td><td>${esc(order.guestName || 'Guest')}<small>${esc(order.tableLabel || '')}</small></td><td>${esc(order.fulfillmentType || 'DINE_IN')}</td><td>${statusPill(order.status,order.status)}</td><td class="align-right amount">${money(order.totalPesewas)}</td></tr>`).join('')}</tbody></table></div>`:liveEmpty('No orders received', 'Real guest and staff orders will appear here.')}</section>`;
+}
+function renderOrders() { return `${pageHeader('Orders', 'Dine-in and pickup orders from this branch.', `<span class="live-label"><i></i>Firestore live</span>`)}${renderOrdersTable(state.orders)}`; }
+function renderKitchen() {
+  return `${pageHeader('Kitchen display', 'Tickets routed to this branch’s preparation stations.', `<span class="live-label"><i></i>Firestore live</span>`)}<div class="kds-banner"><span class="kds-check">${icon('wifi',15)}</span><div><strong>Kitchen ticket feed</strong><small>Only server-accepted tickets appear here.</small></div><span class="kds-mode">LIVE DATA</span></div>${state.kitchenTickets.length ? `<div class="kds-columns">${['new','preparing','ready'].map(status=>`<section class="kds-column"><div class="kds-column-head"><div><span class="kds-dot ${status}"></span><h2>${status==='new'?'New tickets':status==='preparing'?'Preparing':'Ready'}</h2></div><span class="kds-count">${state.kitchenTickets.filter(t=>t.status===status).length}</span></div>${state.kitchenTickets.filter(t=>t.status===status).map(ticket=>`<article class="ticket-card ticket-${status}"><div class="ticket-top"><div><strong>${esc(ticket.orderNumber||ticket.id)}</strong><small>${esc(ticket.tableLabel||ticket.pickupNumber||'Pickup')} · ${esc(ticket.stationId||'Kitchen')}</small></div><span class="ticket-age">${dateAge(ticket.createdAt)}</span></div><div class="ticket-origin">${esc(ticket.guestName||'Guest')} · ${esc(ticket.source||'Order')}</div><div class="ticket-items">${(ticket.items||[]).map(line=>`<div class="ticket-item"><span class="qty-badge">${Number(line.quantity||1)}×</span><div><strong>${esc(line.name)}</strong><small>${esc([line.modifierText,line.note].filter(Boolean).join(' · '))}</small></div></div>`).join('')}</div>${status!=='ready'?`<button class="primary-button full-button" data-ticket-status="${esc(ticket.id)}" data-next="${status==='new'?'preparing':'ready'}">${icon('check',15)} ${status==='new'?'Accept & start':'Mark ready'}</button>`:`<button class="secondary-button full-button" data-ticket-status="${esc(ticket.id)}" data-next="collected">${icon('check',15)} Mark collected</button>`}</article>`).join('')||liveEmpty('No tickets','Tickets in this state will appear here.')}</section>`).join('')}</div>`:liveEmpty('Kitchen queue is empty','Accepted dine-in and pickup orders will generate station tickets here.')}`;
+}
+function renderPickup() {
+  const pickups=state.orders.filter(row=>row.fulfillmentType==='PICKUP');
+  return `${pageHeader('Pickup orders','Guest pickup orders and handoff status.',`<span class="live-label"><i></i>Firestore live</span>`)}${pickups.length?`<section class="panel pickup-panel"><div class="table-wrap"><table class="orders-table"><thead><tr><th>ORDER</th><th>PICKUP TIME</th><th>CUSTOMER</th><th>ITEMS</th><th>PAYMENT</th><th>STATUS</th></tr></thead><tbody>${pickups.map(order=>`<tr><td><strong class="order-id">${esc(order.orderNumber||order.id)}</strong><small>${dateTime(order.createdAt)}</small></td><td>${order.pickupMode==='ASAP'?'ASAP':dateTime(order.pickupAt)}<small>${order.pickupMode==='SCHEDULED'?'Scheduled':'Next available'}</small></td><td>${esc(order.guestName||'Guest')}<small>${esc(order.phone||'')}</small></td><td>${(order.items||[]).map(line=>`${Number(line.quantity||1)}× ${esc(line.name)}`).join(', ')}</td><td>${statusPill(order.paymentStatus,order.paymentStatus||'unpaid')}</td><td>${statusPill(order.status,order.status)}</td></tr>`).join('')}</tbody></table></div></section>`:liveEmpty('No pickup orders yet','Share the restaurant pickup link after publishing the menu. Pickup orders will appear here and route to the kitchen.')}`;
+}
+function renderMenu() {
+  return `${pageHeader('Menu & availability','Live menu items for this branch.',`<button class="primary-button" data-action="create-menu-item">${icon('plus',15)} Add item</button>`)}${state.menuItems.length?`<section class="panel menu-panel"><div class="table-wrap"><table class="orders-table"><thead><tr><th>ITEM</th><th>CATEGORY</th><th>PRICE</th><th>STATION</th><th>GUEST MENU</th><th>AVAILABILITY</th></tr></thead><tbody>${state.menuItems.map(item=>`<tr><td><strong>${esc(item.name)}</strong></td><td>${esc(item.category||'—')}</td><td class="amount">${money(item.pricePesewas)}</td><td>${esc(item.stationId||'—')}</td><td><button class="publish-item ${item.published?'published':''}" data-menu-publish="${esc(item.id)}">${item.published?'Published':'Publish'}</button></td><td><button class="switch ${item.available?'on':''}" data-menu-toggle="${esc(item.id)}"><i></i></button><span class="availability-text">${item.available?'Available':'Sold out'}</span></td></tr>`).join('')}</tbody></table></div></section>`:liveEmpty('No menu items yet','Add the restaurant’s real menu. Prices are stored and validated by the backend before an order is accepted.','<button class="primary-button" data-action="create-menu-item">Add first menu item</button>')}`;
+}
+function renderTeam() { return `${pageHeader('Team & reports','Memberships and live branch activity.')}${liveEmpty('Staff management is not connected yet','This workspace currently includes the restaurant owner account only. Staff invitations, role assignments, and reporting are not enabled in this build.')}`; }
+function renderSettings() {
+  const pickupUrl=state.branch?.publicSlug?`${location.origin}/?pickup=${encodeURIComponent(state.branch.publicSlug)}`:'';
+  const pickup=state.branch?.pickupSettings||{};
+  return `${pageHeader('Settings','Branch identity and channel configuration.',`<span class="live-label"><i></i>Live branch</span>`)}<div class="settings-layout"><nav class="settings-nav"><button class="active">Branch profile</button><button>Order channels</button><button>Payments</button><button>Alerts</button><button>Devices</button></nav><section class="panel settings-panel"><div class="settings-title"><h2>${esc(state.branch?.name||'Branch')}</h2><p>${esc(state.branch?.address||'No address added')} · ${esc(state.branch?.currency||'GHS')} · ${esc(state.branch?.timezone||'Africa/Accra')}</p></div><div class="setting-row"><div><strong>Dine-in</strong><small>Table ordering configuration</small></div>${statusPill(state.branch?.serviceChannels?.dineIn?'available':'cancelled',state.branch?.serviceChannels?.dineIn?'Enabled':'Disabled')}</div><form class="setting-row pickup-settings-form" data-form="pickup-settings"><div><strong>Pickup</strong><small>Enable ASAP or scheduled orders and set kitchen capacity by time slot.</small><div class="pickup-settings-fields"><label><input type="checkbox" name="asapEnabled" ${pickup.asapEnabled!==false?'checked':''}/> ASAP orders</label><label><input type="checkbox" name="scheduledEnabled" ${pickup.scheduledEnabled!==false?'checked':''}/> Scheduled orders</label><label>Opens<input type="time" name="openingTime" value="${esc(pickup.openingTime||'09:00')}" required /></label><label>Closes<input type="time" name="closingTime" value="${esc(pickup.closingTime||'22:00')}" required /></label><label>Slot length<select name="slotMinutes">${[10,15,20,30,45,60].map(n=>`<option value="${n}" ${Number(pickup.slotMinutes||15)===n?'selected':''}>${n} minutes</option>`).join('')}</select></label><label>Orders per slot<input type="number" name="capacityPerSlot" min="1" max="200" value="${Number(pickup.capacityPerSlot||10)}" required /></label><label>Lead time<input type="number" name="leadMinutes" min="0" max="240" value="${Number(pickup.leadMinutes??20)}" required /></label><label>Schedule up to<input type="number" name="horizonDays" min="1" max="14" value="${Number(pickup.horizonDays||7)}" required /></label></div></div><button class="primary-button" type="submit">Save pickup settings</button></form>${pickupUrl?`<div class="setting-row"><div><strong>Guest pickup link</strong><small>${state.branch?.publicMenuPublished?'Published menu link':'Publish the menu before sharing this link'}</small><code>${esc(pickupUrl)}</code></div><button class="secondary-button" data-action="copy-pickup-link" data-url="${esc(pickupUrl)}">Copy link</button></div>`:''}<div class="setting-row"><div><strong>Guest QR / NFC menu</strong><small>${state.branch?.publicMenuPublished?'Published and accepting orders':'Unpublished; guests cannot open this menu yet'}</small></div><button class="${state.branch?.publicMenuPublished?'secondary-button':'primary-button'}" data-action="publish-restaurant" data-published="${state.branch?.publicMenuPublished?'false':'true'}">${state.branch?.publicMenuPublished?'Unpublish menu':'Publish guest menu'}</button></div><div class="setting-row"><div><strong>Signed in as</strong><small>${esc(state.user?.email||'')}</small></div><button class="secondary-button" data-action="signout">${icon('logout',14)} Sign out</button></div><div class="auth-alert settings-alert">Paystack and SMS credentials are configured server-side. This page never stores provider secret keys in the browser.</div></section></div>`;
+}
+function renderContent() {
+  switch(state.page){case'floor':return renderFloor();case'orders':return renderOrders();case'kitchen':return renderKitchen();case'pickup':return renderPickup();case'menu':return renderMenu();case'team':return renderTeam();case'settings':return renderSettings();default:return renderOverview();}
+}
+function navMarkup(){return navGroups.map(group=>`<div class="nav-group"><div class="nav-label">${group.label}</div>${group.items.map(([key,label,glyph])=>`<button class="nav-item ${state.page===key?'active':''}" data-nav="${key}">${icon(glyph,17)}<span>${label}</span></button>`).join('')}</div>`).join('');}
+function renderShell() {
+  const name=state.activeMembership?.tenantName||'Restaurant workspace';
+  const person=state.activeMembership?.displayName||state.user?.displayName||state.user?.email||'Staff member';
+  const branchName=state.branch?.name||'Loading branch…';
+  return `<div class="app-shell"><aside class="sidebar"><div class="brand-lockup"><div class="brand-mark">${icon('chef',18)}</div><div><strong>kora<span>table</span></strong><small>RESTAURANT OPERATIONS</small></div></div><div class="branch-switcher"><span class="branch-logo">${esc(name.slice(0,1).toUpperCase())}</span><div><strong>${esc(name)}</strong><small>${esc(branchName)}</small></div></div><div class="sidebar-nav">${navMarkup()}</div><div class="sidebar-bottom"><div class="profile-card"><div class="profile-avatar">${esc(person.slice(0,1).toUpperCase())}</div><div><strong>${esc(person)}</strong><small>${esc(state.activeMembership?.role||'Staff')}</small></div><button class="icon-button profile-more" data-action="signout">${icon('logout',16)}</button></div></div></aside><main class="main-shell"><header class="topbar"><div class="breadcrumbs"><span>${esc(name)}</span>${icon('chevron',13)}<strong>${esc(pageTitles[state.page])}</strong></div><div class="topbar-right"><span class="live-status"><i></i>${state.firebaseError?'Firebase needs attention':'Live Firebase data'}</span><button class="icon-button notification-button" data-action="notifications" aria-label="Notifications">${icon('bell',18)}${state.serviceRequests.filter(row=>['new','escalated'].includes(row.status)).length?`<i>${state.serviceRequests.filter(row=>['new','escalated'].includes(row.status)).length}</i>`:''}</button><div class="topbar-divider"></div><span class="current-shift"><span class="online-dot"></span>${state.firebaseError?'Check connection':'Branch connected'}</span><button class="mobile-menu icon-button" data-action="mobile-menu">${icon('menu',19)}</button></div></header>${state.firebaseError?`<div class="connection-error">${icon('close',15)}${esc(state.firebaseError)}</div>`:''}<section class="content-area">${renderContent()}</section><footer class="app-footer"><span>Kora Table · ${esc(branchName)}</span><span>Live branch workspace</span><span class="footer-version">FIRESTORE <i></i> ${state.firebaseError?'ATTENTION':'CONNECTED'}</span></footer></main>${state.showNotifications?`<div class="notification-popover"><div class="notification-head"><strong>Service requests</strong><button class="text-action" data-action="close-notifications">Close</button></div>${state.serviceRequests.filter(row=>['new','escalated'].includes(row.status)).map(row=>`<div class="notification-item">${icon('bell',15)}<div><strong>${esc(row.requestType||'Guest request')} · Table ${esc(row.tableLabel||'—')}</strong><small>${esc(row.note||'')} · ${dateAge(row.createdAt)}</small></div></div>`).join('')||'<div class="empty-state">No new requests.</div>'}</div>`:''}</div>`;
+}
+function render() {
+  if(state.phase==='setup'){app.innerHTML=renderSetup();return;}
+  if(state.phase==='loading'){app.innerHTML='<main class="auth-shell"><div class="loader-mark">'+icon('chef',20)+'</div><p class="auth-copy">Connecting to Firebase…</p></main>';return;}
+  if(state.phase==='auth'||state.phase==='verify'){app.innerHTML=renderAuth();return;}
+  if(state.phase==='onboarding'){app.innerHTML=renderOnboarding();return;}
+  if(state.phase==='no-membership'){app.innerHTML=`<main class="auth-shell"><section class="auth-card"><span class="eyebrow">ACCESS REQUIRED</span><h1>No restaurant workspace assigned</h1><p class="auth-copy">Your account is verified, but it has no active restaurant membership. Ask the restaurant owner to invite you, or sign in with the owner account.</p><button class="secondary-button" data-action="signout">${icon('logout',15)} Sign out</button></section></main>`;return;}
+  app.innerHTML=renderShell();
+  if(state.tableQr){app.insertAdjacentHTML('beforeend',`<div class="modal-backdrop"><section class="table-qr-modal"><button class="guest-close" data-action="close-table-qr">×</button><span class="eyebrow">TABLE ${esc(state.tableQr.label)}</span><h2>Guest QR and NFC link</h2><p>Print this QR code or copy the same secure link to program an NFC tag.</p><canvas id="table-qr-canvas"></canvas><div id="table-qr-error" class="muted-label"></div><small class="qr-link">${esc(state.tableQr.url)}</small><div class="page-actions"><button class="secondary-button" data-action="copy-table-link">Copy NFC link</button><button class="primary-button" data-action="print-table-qr">Print QR</button></div></section></div>`);drawTableQr();}
+}
+async function drawTableQr(){
+  const canvas=document.querySelector('#table-qr-canvas');if(!canvas||canvas.dataset.ready)return;
+  try{const qr=await import('https://esm.sh/qrcode@1.5.4');await qr.toCanvas(canvas,state.tableQr.url,{width:220,margin:1,color:{dark:'#10231e',light:'#ffffff'}});canvas.dataset.ready='true';}
+  catch{const note=document.querySelector('#table-qr-error');if(note)note.textContent='QR could not be rendered. Copy the guest link and print it through the restaurant.';}
+}
+function onData(key,value){
+  if(key==='branch')state.branch=value;
+  else if(key==='tables')state.tables=value;
+  else if(key==='orders')state.orders=value;
+  else if(key==='kitchenTickets')state.kitchenTickets=value;
+  else if(key==='serviceRequests'){
+    const previous=new Set(state.serviceRequests.map(row=>row.id));
+    if(state.requestsLoaded&&value.some(row=>!previous.has(row.id)&&['new','escalated'].includes(row.status)))requestTone();
+    if(state.requestsLoaded&&value.some(row=>state.serviceRequests.some(old=>old.id===row.id&&old.status!=='escalated'&&row.status==='escalated')))requestTone();
+    state.serviceRequests=value;state.requestsLoaded=true;
+  }
+  else if(key==='menuItems')state.menuItems=value;
+  render();
+}
+function onFirebaseError(error){
+  console.error(error);
+  state.firebaseError=error?.code==='permission-denied'?'Your account is not authorized for this branch. Ask an owner to review your membership.':(error?.message||'Firebase connection error.');
+  render();
+}
+async function chooseMemberships(memberships){
+  state.memberships=memberships.filter(item=>item.active!==false);
+  if(!state.memberships.length){state.phase='onboarding';render();return;}
+  const remembered=localStorage.getItem('kora-active-membership');
+  state.activeMembership=state.memberships.find(item=>item.id===remembered)||state.memberships[0];
+  state.tenantId=state.activeMembership.tenantId||state.activeMembership.id;
+  const allowed=state.activeMembership.branchIds||[];
+  if(!allowed.length){state.phase='no-membership';render();return;}
+  const storedBranch=localStorage.getItem('kora-active-branch');
+  state.branchId=allowed.includes(storedBranch)?storedBranch:allowed[0];
+  localStorage.setItem('kora-active-membership',state.activeMembership.id);
+  localStorage.setItem('kora-active-branch',state.branchId);
+  state.phase='app';
+  if(state.unsubBranch)state.unsubBranch();
+  state.unsubBranch=await watchBranch(state.tenantId,state.branchId,onData,onFirebaseError);
+  render();
+}
+async function start() {
+  if(!hasFirebaseConfig()){state.phase='setup';render();return;}
+  try {
+    state.unsubAuth=await observeAuth(async user=>{
+      if(state.unsubMemberships){state.unsubMemberships();state.unsubMemberships=null;}
+      if(state.unsubBranch){state.unsubBranch();state.unsubBranch=null;}
+      state.user=user||null;
+      state.firebaseError='';
+      if(!user){state.phase='auth';render();return;}
+      if(!user.emailVerified){state.phase='verify';render();return;}
+      state.phase='loading';render();
+      state.unsubMemberships=await watchMemberships(user.uid,chooseMemberships,onFirebaseError);
+    },onFirebaseError);
+  } catch(error){onFirebaseError(error);state.phase='setup';render();}
+}
+
+function requestTone(){
+  if(!state.soundEnabled)return;
+  try{const A=window.AudioContext||window.webkitAudioContext;const c=new A();[660,880].forEach((f,i)=>{const o=c.createOscillator(),g=c.createGain();o.frequency.value=f;g.gain.setValueAtTime(.0001,c.currentTime+i*.12);g.gain.exponentialRampToValueAtTime(.11,c.currentTime+i*.12+.02);g.gain.exponentialRampToValueAtTime(.0001,c.currentTime+i*.12+.18);o.connect(g).connect(c.destination);o.start(c.currentTime+i*.12);o.stop(c.currentTime+i*.12+.2);});setTimeout(()=>c.close(),500);}catch{}
+  if(navigator.vibrate)navigator.vibrate([80,45,80]);
+}
+async function handleAction(action,target){
+  clearError();
+  try{
+    if(action==='toggle-auth'){state.authMode=state.authMode==='signin'?'signup':'signin';render();return;}
+    if(action==='resend-verification'){state.busy=true;render();await resendVerification(state.user);state.busy=false;state.uiError='Verification email sent.';render();return;}
+    if(action==='signout'){await signOut();state.page='overview';return;}
+    if(action==='notifications'){state.showNotifications=!state.showNotifications;render();return;}
+    if(action==='close-notifications'){state.showNotifications=false;render();return;}
+    if(action==='close-table-qr'){state.tableQr=null;render();return;}
+    if(action==='copy-table-link'){await navigator.clipboard.writeText(state.tableQr.url);toast('Guest link copied. Write this URL to the NFC tag.');return;}
+    if(action==='copy-pickup-link'){await navigator.clipboard.writeText(target.dataset.url);toast('Pickup link copied.');return;}
+    if(action==='print-table-qr'){
+      const canvas=document.querySelector('#table-qr-canvas');if(!canvas?.dataset.ready)return toast('QR is still generating. Try again shortly.',true);
+      const popup=window.open('','_blank','width=460,height=560');if(!popup)return toast('Allow pop-ups to print this QR code.',true);
+      popup.document.write(`<html><head><title>Table ${esc(state.tableQr.label)} QR</title><style>body{font:16px Arial,sans-serif;text-align:center;padding:30px;color:#10231e}img{width:260px;height:260px}small{word-break:break-all;color:#556}</style></head><body><h1>${esc(state.tableQr.label)}</h1><p>Scan to open the restaurant menu</p><img src="${canvas.toDataURL('image/png')}"/><p>Tap NFC or scan QR to order</p><small>${esc(state.tableQr.url)}</small><script>window.onload=()=>window.print()<\/script></body></html>`);popup.document.close();return;
+    }
+    if(action==='toggle-sound'){state.soundEnabled=!state.soundEnabled;render();return;}
+    if(action==='publish-restaurant'){
+      const published=target.dataset.published==='true';
+      await command('publishRestaurant',{tenantId:state.tenantId,branchId:state.branchId,published});
+      toast(published?'Guest menu is published.':'Guest menu is unpublished.');return;
+    }
+    if(action==='add-table'){
+      const label=prompt('Table label');if(!label?.trim())return;
+      const seatCount=Number(prompt('Number of seats','2'));if(!Number.isInteger(seatCount)||seatCount<1)return toast('Enter a valid seat count.',true);
+      const shape=prompt('Shape: round, square, or rectangle','round')||'round';
+      const area=prompt('Dining area','Main room')||'Main room';
+      const result=await command('createTable',{tenantId:state.tenantId,branchId:state.branchId,label:label.trim(),seatCount,shape,area,guestBaseUrl:location.origin});
+      state.tableQr={label:label.trim(),url:result.guestUrl};render();
+      toast(`Table ${label.trim()} created.`);
+      return;
+    }
+    if(action==='create-menu-item'){
+      const name=prompt('Menu item name');if(!name?.trim())return;
+      const price=Number(prompt('Price in GHS','35'));if(!Number.isFinite(price)||price<0)return toast('Enter a valid price.',true);
+      const category=prompt('Category','Rice & mains')||'Menu';
+      const stationId=prompt('Kitchen station ID','hot-kitchen')||'hot-kitchen';
+      await command('createMenuItem',{tenantId:state.tenantId,branchId:state.branchId,name:name.trim(),category,stationId,pricePesewas:Math.round(price*100)});
+      toast(`${name.trim()} created in the live menu.`);return;
+    }
+  }catch(error){state.busy=false;toast(error.message||'Action failed.',true);}
+}
+
+app.addEventListener('submit',async event=>{
+  const form=event.target.closest('form[data-form]');if(!form)return;
+  event.preventDefault();clearError();state.busy=true;render();
+  const data=Object.fromEntries(new FormData(form).entries());
+  try{
+    if(form.dataset.form==='pickup-settings'){
+      await command('setPickupSettings',{tenantId:state.tenantId,branchId:state.branchId,settings:{asapEnabled:form.elements.namedItem('asapEnabled').checked,scheduledEnabled:form.elements.namedItem('scheduledEnabled').checked,openingTime:data.openingTime,closingTime:data.closingTime,slotMinutes:Number(data.slotMinutes),capacityPerSlot:Number(data.capacityPerSlot),leadMinutes:Number(data.leadMinutes),horizonDays:Number(data.horizonDays)}});
+      toast('Pickup settings saved.');state.busy=false;render();return;
+    }
+    if(form.dataset.form==='auth'){
+      if(state.authMode==='signup'){
+        if(data.password!==data.confirmPassword)throw new Error('Passwords do not match.');
+        await createAccount(data.email,data.password);
+      }else await signIn(data.email,data.password);
+    }
+    if(form.dataset.form==='onboarding'){
+      await command('bootstrapRestaurant',{restaurantName:data.restaurantName,branchName:data.branchName,address:data.address||''});
+      toast('Restaurant workspace created. Loading its live branch…');
+    }
+  }catch(error){state.busy=false;state.uiError=error.message||'Unable to complete the request.';render();return;}
+  state.busy=false;render();
+});
+app.addEventListener('click',async event=>{
+  const nav=event.target.closest('[data-nav]');if(nav){state.page=nav.dataset.nav;render();return;}
+  const ack=event.target.closest('[data-ack]');if(ack){try{await command('acknowledgeServiceRequest',{tenantId:state.tenantId,branchId:state.branchId,requestId:ack.dataset.ack});toast('Request acknowledged.');}catch(error){toast(error.message||'Unable to acknowledge request.',true);}return;}
+  const ticket=event.target.closest('[data-ticket-status]');if(ticket){try{await command('updateKitchenTicket',{tenantId:state.tenantId,branchId:state.branchId,ticketId:ticket.dataset.ticketStatus,status:ticket.dataset.next});toast('Kitchen ticket updated.');}catch(error){toast(error.message||'Unable to update ticket.',true);}return;}
   const menuToggle=event.target.closest('[data-menu-toggle]');if(menuToggle){const item=state.menuItems.find(row=>row.id===menuToggle.dataset.menuToggle);if(!item)return;try{await command('setMenuAvailability',{tenantId:state.tenantId,branchId:state.branchId,itemId:item.id,available:!item.available});toast(`${item.name} availability updated.`);}catch(error){toast(error.message||'Unable to update menu.',true);}return;}
   const menuPublish=event.target.closest('[data-menu-publish]');if(menuPublish){const item=state.menuItems.find(row=>row.id===menuPublish.dataset.menuPublish);if(!item)return;try{await command('publishMenuItem',{tenantId:state.tenantId,branchId:state.branchId,itemId:item.id,published:!item.published});toast(`${item.name} ${item.published?'removed from':'published to'} the guest menu.`);}catch(error){toast(error.message||'Unable to publish menu item.',true);}return;}
   const action=event.target.closest('[data-action]');if(action){await handleAction(action.dataset.action,action);return;}
@@ -110,7 +281,7 @@ function renderFloor() {
   const table=event.target.closest('[data-table]');if(table){toast(`Table ${table.dataset.table} selected.`);return;}
 });
 
-if (new URLSearchParams(location.search).has('table')) {
+if (new URLSearchParams(location.search).has('table') || new URLSearchParams(location.search).has('pickup')) {
   import('./guest.js').then(module => module.startGuest());
 } else {
   start();
