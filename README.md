@@ -9,13 +9,15 @@ Kora Table is being built as a real Firebase-backed restaurant operations produc
 - Live branch dashboard, floor table list, guest request queue, kitchen ticket board, menu availability and publication controls.
 - Table creation with unique opaque guest tokens. QR opens the guest menu; the same secure URL can be written to an NFC tag.
 - Guest ordering for dine-in. The backend re-reads published prices, calculates totals, saves orders, creates kitchen tickets for manual payment, and adds an alert to the waiter queue.
+- Guest pickup ordering through a restaurant-specific link. Customers can choose ASAP or scheduled pickup windows; Firestore transactions enforce per-slot order capacity. Restaurant owners configure opening hours, lead time, slot length, capacity, and scheduling horizon.
+- Pickup checkout supports Paystack Mobile Money or pay-at-counter. Payment-authorized orders route to kitchen stations and the waiter alert queue; opt-in order SMS uses mNotify. Unpaid MoMo pickup reservations expire after ten minutes and release slot capacity.
 - Paystack Ghana Mobile Money charge initiation. The kitchen receives a Paystack order only after a valid signed success webhook; Ghana providers are MTN (`mtn`), AirtelTigo (`atl`), and Telecel (`vod`).
 - Optional, consent-based order SMS through mNotify BMS v2.
 - A scheduled escalation job marks unanswered table requests for supervisor attention after approximately five minutes.
 
 ## Not implemented yet
 
-Pickup ordering and scheduled pickup slots, split bills, per-guest multi-order sessions, customer waiting game, editable/mergeable floor-plan layout, staff invitation and roles UI, background push alerts, refunds/cancellations, and optional GRA e-VAT integration still need implementation. The current floor view supports round, square, and rectangle table records but not drag positioning or joined tables. SMS currently covers the guest order receipt only. Do not present these as finished features.
+Split bills, per-guest multi-order sessions, customer waiting game, editable/mergeable floor-plan layout, staff invitation and roles UI, background push alerts, refunds/cancellations, and optional GRA e-VAT integration still need implementation. The current floor view supports round, square, and rectangle table records but not drag positioning or joined tables. SMS currently covers opted-in order receipts; ready/collection notifications are not implemented. Capacity and pickup settings need venue-specific configuration before a live pilot.
 
 ## Connect a real Firebase project
 
