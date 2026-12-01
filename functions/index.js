@@ -562,7 +562,7 @@ exports.createBillShares = onCall({ region: REGION, maxInstances: 20 }, async re
       transaction.create(db.doc(`publicBillTokens/${share.tokenHash}`), { tenantId: resolved.token.tenantId, branchId: resolved.token.branchId, orderId, shareId: share.shareId, active: true, createdAt: admin.firestore.FieldValue.serverTimestamp() });
     }
   });
-  return { orderId, orderNumber: orderSnap.get('orderNumber'), shares: shares.map(share => ({ guestName: share.guestName, amountPesewas: share.amountPesewas, token: share.token })) };
+  return { orderId, orderNumber: orderSnap.get('orderNumber'), shares: shares.map(share => ({ guestName: share.guestName, phone: share.phone, amountPesewas: share.amountPesewas, token: share.token })) };
 });
 
 async function resolveBillToken(rawToken) {
