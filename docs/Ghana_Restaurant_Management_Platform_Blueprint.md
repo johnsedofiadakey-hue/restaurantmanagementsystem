@@ -466,3 +466,9 @@ Other people at the same table can start separate named sessions. The current sl
 
 The guest order status screen includes Plate Match, a short four-pair memory game available while a dine-in or pickup customer waits. It tracks moves and elapsed time, remembers the guest's best move count locally for the current session/order, and lets them replay. The game is optional and has no prize, discount, or effect on the order or bill. Scores are not sent to Firebase.
 
+## 24. Current build status — editable floor plan and joined tables
+
+Owners and managers can switch the floor screen into edit mode, drag tables to normalized positions on a responsive floor canvas, and select multiple tables. The edit control updates the table label, seat count, round/square/rectangle shape, and dining area. Selected tables can be joined into a branch-scoped group or separated. Position and detail changes use membership-checked Firebase callable functions; group creation validates that 2–8 existing tables in the same branch are selected and that none already belongs to another group. Firestore listeners distribute updates to the other staff screens.
+
+The joined group is currently a floor-plan seating label and visual grouping. A later reservation or active dining-session workflow must use that group to treat joined tables as one party or combined bill; this build does not yet merge table orders, capacity, or bills.
+
