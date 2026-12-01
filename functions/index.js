@@ -103,6 +103,68 @@ exports.createTable = onCall({ region: REGION, maxInstances: 20 }, async request
   return { tableId, tableToken: token, guestUrl: `${request.data?.guestBaseUrl || ''}/?table=${encodeURIComponent(token)}` };
 });
 
+exports.updateTableLayout = onCall({ region: REGION, maxInstances: 20 }, async request => {
+  const uid = requireUser(request);
+  const { tenantId, branchId } = request.data || {};
+  await requireMembership(uid, tenantId, branchId, [ROLE.OWNER, ROLE.MANAGER]);
+  const tableId = safeId(request.data?.tableId, 'Table ID');
+  const tableRef = branchRef(tenantId, branchId).collection('tables').doc(tableId);
+  const update = { updatedAt: admin.firestore.FieldValue.serverTimestamp(), updatedBy: uid };
+  if (request.data?.position) {
+    const { x, y, rotation = 0 } = request.data.position;
+    if (![x, y, rotation].every(value => Number.isFinite(Number(value))) || Number(x) < 0 || Number(x) > 100 || Number(y) < 0 || Number(y) > 100 || Number(rotation) < 0 || Number(rotation) >= 360) throw new HttpsError('invalid-argument', 'Table position or rotation is invalid.');
+    update.position = { x: Number(x), y: Number(y), rotation: Number(rotation) };
+  }
+  if (request.data?.shape !== undefined) {
+    if (!['round', 'square', 'rectangle'].includes(request.data.shape)) throw new HttpsError('invalid-argument', 'Choose a round, square, or rectangle table.');
+    update.shape = request.data.shape;
+  }
+  if (request.data?.seatCount !== undefined) {
+    const seats = Number(request.data.seatCount);
+    if (!Number.isInteger(seats) || seats < 1 || seats > 24) throw new HttpsError('invalid-argument', 'Seat count must be between 1 and 24.');
+    update.seatCount = seats;
+  }
+  if (request.data?.label !== undefined) update.label = cleanText(request.data.label, 'Table label', 24);
+  if (request.data?.area !== undefined) update.area = cleanText(request.data.area, 'Dining area', 60);
+  await db.runTransaction(async transaction => {
+    const snap = await transaction.get(tableRef);
+    if (!snap.exists) throw new HttpsError('not-found', 'Table not found in this branch.');
+    transaction.update(tableRef, update);
+  });
+  return { ok: true };
+});
+
+exports.joinTables = onCall({ region: REGION, maxInstances: 20 }, async request => {
+  const uid = requireUser(request);
+  const { tenantId, branchId } = request.data || {};
+  await requireMembership(uid, tenantId, branchId, [ROLE.OWNER, ROLE.MANAGER]);
+  const ids = [...new Set(Array.isArray(request.data?.tableIds) ? request.data.tableIds.map(id => safeId(id, 'Table ID')) : [])];
+  if (ids.length < 2 || ids.length > 8) throw new HttpsError('invalid-argument', 'Select between 2 and 8 tables to join.');
+  const refs = ids.map(id => branchRef(tenantId, branchId).collection('tables').doc(id));
+  const groupId = newId();
+  await db.runTransaction(async transaction => {
+    const snapshots = await transaction.getAll(...refs);
+    if (snapshots.some(snap => !snap.exists)) throw new HttpsError('not-found', 'One or more tables were not found in this branch.');
+    if (snapshots.some(snap => snap.get('tableGroupId'))) throw new HttpsError('failed-precondition', 'Separate existing joined tables before creating another group.');
+    const now = admin.firestore.FieldValue.serverTimestamp();
+    refs.forEach(ref => transaction.update(ref, { tableGroupId: groupId, updatedAt: now, updatedBy: uid }));
+  });
+  return { groupId };
+});
+
+exports.separateTables = onCall({ region: REGION, maxInstances: 20 }, async request => {
+  const uid = requireUser(request);
+  const { tenantId, branchId } = request.data || {};
+  await requireMembership(uid, tenantId, branchId, [ROLE.OWNER, ROLE.MANAGER]);
+  const groupId = safeId(request.data?.groupId, 'Table group ID');
+  const tables = await branchRef(tenantId, branchId).collection('tables').where('tableGroupId', '==', groupId).get();
+  if (tables.empty) throw new HttpsError('not-found', 'Joined table group not found.');
+  const batch = db.batch();
+  tables.docs.forEach(doc => batch.update(doc.ref, { tableGroupId: admin.firestore.FieldValue.delete(), updatedAt: admin.firestore.FieldValue.serverTimestamp(), updatedBy: uid }));
+  await batch.commit();
+  return { ok: true };
+});
+
 exports.acknowledgeServiceRequest = onCall({ region: REGION, maxInstances: 30 }, async request => {
   const uid = requireUser(request);
   const { tenantId, branchId, requestId } = request.data || {};
