@@ -42,7 +42,7 @@ const state = {
   phase: 'loading', page: 'overview', authMode: 'signin', user: null, memberships: [], activeMembership: null,
   tenantId: null, branchId: null, branch: null, tables: [], orders: [], kitchenTickets: [],
   serviceRequests: [], menuItems: [], requestsLoaded: false, firebaseError: '', uiError: '', busy: false, soundEnabled: true,
-  showNotifications: false, tableQr: null, unsubAuth: null, unsubMemberships: null, unsubBranch: null,
+  showNotifications: false, tableQr: null, floorEdit: false, selectedFloorTables: [], unsubAuth: null, unsubMemberships: null, unsubBranch: null,
 };
 const navGroups = [
   { label: 'SERVICE', items: [['overview', 'Overview', 'grid'], ['floor', 'Floor & tables', 'floor'], ['orders', 'Orders', 'receipt'], ['kitchen', 'Kitchen display', 'chef'], ['pickup', 'Pickup orders', 'bag']] },
@@ -101,8 +101,18 @@ function tableTile(table) {
   return `<button class="table-tile table-small shape-${shape} ${table.status === 'available' ? 'status-available' : table.status === 'request' ? 'status-request' : table.status === 'ready' ? 'status-ready' : 'status-occupied'}" data-table="${esc(table.id)}"><span class="tile-seats">${Number(table.seatCount || 0)} seats</span><span class="tile-number">${esc(table.label || '—')}</span></button>`;
 }
 function renderFloor() {
-  const actions = `<button class="primary-button" data-action="add-table">${icon('plus',15)} Add table</button>`;
-  return `${pageHeader('Floor & tables', 'Manage physical tables and active service sessions.', actions)}<div class="floor-toolbar"><div class="area-tabs">${[...new Set(state.tables.map(row=>row.area).filter(Boolean))].map((area,index)=>`<button class="area-tab ${index===0?'selected':''}" data-area="${esc(area)}">${esc(area)} <span>${state.tables.filter(row=>row.area===area).length}</span></button>`).join('') || '<span class="muted-label">No areas configured</span>'}</div><div class="floor-toolbar-right"><span class="live-label"><i></i>Firestore live</span><span class="toolbar-divider"></span><span class="sound-toggle">${icon('bell',14)} Waiter alert sound <button class="switch ${state.soundEnabled?'on':''}" data-action="toggle-sound"><i></i></button></span></div></div><div class="floor-workspace"><section class="panel floor-canvas-panel"><div class="floor-canvas-title"><div><h2>${esc(state.branch?.name || 'Dining area')}</h2><p>Select a table to view current service state.</p></div></div>${state.tables.length ? `<div class="floor-canvas"><div class="canvas-tables">${state.tables.map((row,index)=>`<div class="canvas-table-wrap">${tableTile(row)}<span class="table-caption">${esc(row.area||'')}</span></div>`).join('')}</div></div>` : liveEmpty('Floor plan is empty', 'Create tables for this branch. Shapes, positions, and joined table groups are stored in Firestore.', '<button class="primary-button" data-action="add-table">Create a table</button>')}</section><aside class="floor-side">${renderRequests()}</aside></div>`;
+  const actions = `<button class="secondary-button" data-action="toggle-floor-edit">${state.floorEdit?'Done editing':'Edit floor plan'}</button><button class="primary-button" data-action="add-table">${icon('plus',15)} Add table</button>`;
+  const selected = state.tables.filter(row=>state.selectedFloorTables.includes(row.id));
+  const groupIds = [...new Set(selected.map(row=>row.tableGroupId).filter(Boolean))];
+  const controls = state.floorEdit ? `<div class="floor-edit-tools"><span>${state.selectedFloorTables.length} selected · drag tables to arrange</span><button class="secondary-button" data-action="edit-floor-table" ${selected.length!==1?'disabled':''}>Edit selected</button><button class="secondary-button" data-action="join-floor-tables" ${selected.length<2?'disabled':''}>Join selected</button><button class="secondary-button" data-action="separate-floor-tables" ${groupIds.length!==1?'disabled':''}>Separate group</button></div>` : '';
+  const positioned = state.tables.map((row,index)=>{
+    const x=Number.isFinite(Number(row.position?.x))&&Number(row.position?.x)>0?Number(row.position.x):12+(index%5)*18;
+    const y=Number.isFinite(Number(row.position?.y))&&Number(row.position?.y)>0?Number(row.position.y):18+Math.floor(index/5)*24;
+    const selectedClass=state.selectedFloorTables.includes(row.id)?' floor-selected':'';
+    const groupClass=row.tableGroupId?' floor-joined':'';
+    return `<div class="canvas-table-wrap${selectedClass}${groupClass}" data-floor-drag="${esc(row.id)}" style="left:${Math.min(96,Math.max(4,x))}%;top:${Math.min(92,Math.max(8,y))}%">${tableTile(row)}${row.tableGroupId?'<span class="joined-badge">Joined</span>':''}<span class="table-caption">${esc(row.area||'')}</span></div>`;
+  }).join('');
+  return `${pageHeader('Floor & tables', 'Arrange the room, set table shapes and seats, and join tables for larger parties.', actions)}<div class="floor-toolbar"><div class="area-tabs">${[...new Set(state.tables.map(row=>row.area).filter(Boolean))].map((area,index)=>`<button class="area-tab ${index===0?'selected':''}" data-area="${esc(area)}">${esc(area)} <span>${state.tables.filter(row=>row.area===area).length}</span></button>`).join('') || '<span class="muted-label">No areas configured</span>'}</div><div class="floor-toolbar-right"><span class="live-label"><i></i>Firestore live</span><span class="toolbar-divider"></span><span class="sound-toggle">${icon('bell',14)} Waiter alert sound <button class="switch ${state.soundEnabled?'on':''}" data-action="toggle-sound"><i></i></button></span></div></div><div class="floor-workspace"><section class="panel floor-canvas-panel"><div class="floor-canvas-title"><div><h2>${esc(state.branch?.name || 'Dining area')}</h2><p>${state.floorEdit?'Drag to position · tap to select multiple':'Choose Edit floor plan to position, resize, and join tables.'}</p></div></div>${controls}${state.tables.length ? `<div class="floor-canvas ${state.floorEdit?'floor-canvas-edit':''}"><div class="floor-grid-lines"></div>${positioned}<span class="floor-entry-label">ENTRY</span></div>` : liveEmpty('Floor plan is empty', 'Create tables for this branch.', '<button class="primary-button" data-action="add-table">Create a table</button>')}</section><aside class="floor-side">${renderRequests()}</aside></div>`;
 }
 function renderOrdersTable(rows) {
   return `<section class="panel recent-panel"><div class="panel-head"><div><h2>Orders</h2><p>Orders persisted in this branch.</p></div><button class="text-action" data-nav="orders">View all ${icon('arrow',14)}</button></div>${rows.length ? `<div class="table-wrap"><table class="orders-table"><thead><tr><th>ORDER</th><th>GUEST / TABLE</th><th>FULFILMENT</th><th>STATUS / PAYMENT</th><th class="align-right">TOTAL</th></tr></thead><tbody>${rows.map(order=>`<tr><td><strong class="order-id">${esc(order.orderNumber || order.id)}</strong><small>${dateTime(order.createdAt)}</small></td><td>${esc(order.guestName || 'Guest')}<small>${esc(order.tableLabel || '')}${order.source==='SESSION_ADD_ON'?' · Add-on':''}</small></td><td>${esc(order.fulfillmentType || 'DINE_IN')}</td><td>${statusPill(order.status,order.status)}<small>${esc(order.paymentStatus||'unpaid')}${order.billSplitMode?` · ${money(order.splitPaidPesewas||0)} paid of ${money(order.totalPesewas)}`:''}</small></td><td class="align-right amount">${money(order.totalPesewas)}</td></tr>`).join('')}</tbody></table></div>`:liveEmpty('No orders received', 'Real guest and staff orders will appear here.')}</section>`;
@@ -222,6 +232,22 @@ async function handleAction(action,target){
       popup.document.write(`<html><head><title>Table ${esc(state.tableQr.label)} QR</title><style>body{font:16px Arial,sans-serif;text-align:center;padding:30px;color:#10231e}img{width:260px;height:260px}small{word-break:break-all;color:#556}</style></head><body><h1>${esc(state.tableQr.label)}</h1><p>Scan to open the restaurant menu</p><img src="${canvas.toDataURL('image/png')}"/><p>Tap NFC or scan QR to order</p><small>${esc(state.tableQr.url)}</small><script>window.onload=()=>window.print()<\/script></body></html>`);popup.document.close();return;
     }
     if(action==='toggle-sound'){state.soundEnabled=!state.soundEnabled;render();return;}
+    if(action==='toggle-floor-edit'){state.floorEdit=!state.floorEdit;state.selectedFloorTables=[];render();return;}
+    if(action==='edit-floor-table'){
+      const table=state.tables.find(row=>row.id===state.selectedFloorTables[0]);if(!table)return;
+      const label=prompt('Table label',table.label||'');if(!label?.trim())return;
+      const seats=Number(prompt('Number of seats (1–24)',String(table.seatCount||2)));if(!Number.isInteger(seats)||seats<1||seats>24)return toast('Enter a seat count from 1 to 24.',true);
+      const shape=(prompt('Shape: round, square, or rectangle',table.shape||'round')||'').toLowerCase();if(!['round','square','rectangle'].includes(shape))return toast('Choose round, square, or rectangle.',true);
+      const area=prompt('Dining area',table.area||'Main room');if(!area?.trim())return;
+      await command('updateTableLayout',{tenantId:state.tenantId,branchId:state.branchId,tableId:table.id,label:label.trim(),seatCount:seats,shape,area:area.trim()});toast(`${label.trim()} updated.`);return;
+    }
+    if(action==='join-floor-tables'){
+      const result=await command('joinTables',{tenantId:state.tenantId,branchId:state.branchId,tableIds:state.selectedFloorTables});state.selectedFloorTables=[];toast(`Joined table group created (${result.groupId.slice(0,6)}).`);return;
+    }
+    if(action==='separate-floor-tables'){
+      const groupId=state.tables.find(row=>state.selectedFloorTables.includes(row.id))?.tableGroupId;if(!groupId)return;
+      await command('separateTables',{tenantId:state.tenantId,branchId:state.branchId,groupId});state.selectedFloorTables=[];toast('Tables separated.');return;
+    }
     if(action==='publish-restaurant'){
       const published=target.dataset.published==='true';
       await command('publishRestaurant',{tenantId:state.tenantId,branchId:state.branchId,published});
@@ -232,7 +258,7 @@ async function handleAction(action,target){
       const seatCount=Number(prompt('Number of seats','2'));if(!Number.isInteger(seatCount)||seatCount<1)return toast('Enter a valid seat count.',true);
       const shape=prompt('Shape: round, square, or rectangle','round')||'round';
       const area=prompt('Dining area','Main room')||'Main room';
-      const result=await command('createTable',{tenantId:state.tenantId,branchId:state.branchId,label:label.trim(),seatCount,shape,area,guestBaseUrl:location.origin});
+      const result=await command('createTable',{tenantId:state.tenantId,branchId:state.branchId,label:label.trim(),seatCount,shape,area,x:12+(state.tables.length%5)*18,y:18+Math.floor(state.tables.length/5)*24,guestBaseUrl:location.origin});
       state.tableQr={label:label.trim(),url:result.guestUrl};render();
       toast(`Table ${label.trim()} created.`);
       return;
@@ -278,7 +304,25 @@ app.addEventListener('click',async event=>{
   const menuPublish=event.target.closest('[data-menu-publish]');if(menuPublish){const item=state.menuItems.find(row=>row.id===menuPublish.dataset.menuPublish);if(!item)return;try{await command('publishMenuItem',{tenantId:state.tenantId,branchId:state.branchId,itemId:item.id,published:!item.published});toast(`${item.name} ${item.published?'removed from':'published to'} the guest menu.`);}catch(error){toast(error.message||'Unable to publish menu item.',true);}return;}
   const action=event.target.closest('[data-action]');if(action){await handleAction(action.dataset.action,action);return;}
   const area=event.target.closest('[data-area]');if(area){document.querySelectorAll('.area-tab').forEach(row=>row.classList.remove('selected'));area.classList.add('selected');return;}
+  const floorTable=event.target.closest('[data-floor-drag]');if(floorTable&&state.floorEdit){if(floorTable.dataset.dragged){delete floorTable.dataset.dragged;return;}const id=floorTable.dataset.floorDrag;state.selectedFloorTables=state.selectedFloorTables.includes(id)?state.selectedFloorTables.filter(value=>value!==id):[...state.selectedFloorTables,id];render();return;}
   const table=event.target.closest('[data-table]');if(table){toast(`Table ${table.dataset.table} selected.`);return;}
+});
+
+let floorDrag=null;
+app.addEventListener('pointerdown',event=>{
+  const node=event.target.closest('[data-floor-drag]');if(!state.floorEdit||!node)return;
+  const canvas=node.closest('.floor-canvas');if(!canvas)return;
+  floorDrag={id:node.dataset.floorDrag,node,canvas,startX:event.clientX,startY:event.clientY,left:node.offsetLeft,top:node.offsetTop,moved:false};node.setPointerCapture?.(event.pointerId);
+});
+app.addEventListener('pointermove',event=>{
+  if(!floorDrag)return;const dx=event.clientX-floorDrag.startX,dy=event.clientY-floorDrag.startY;if(Math.abs(dx)+Math.abs(dy)>4)floorDrag.moved=true;
+  if(!floorDrag.moved)return;const node=floorDrag.node,canvas=floorDrag.canvas;const x=Math.max(4,Math.min(96,(floorDrag.left+dx)/canvas.clientWidth*100));const y=Math.max(8,Math.min(92,(floorDrag.top+dy)/canvas.clientHeight*100));node.style.left=`${x}%`;node.style.top=`${y}%`;
+});
+app.addEventListener('pointerup',async()=>{
+  if(!floorDrag)return;const drag=floorDrag;floorDrag=null;if(!drag.moved)return;
+  drag.node.dataset.dragged='true';const x=parseFloat(drag.node.style.left),y=parseFloat(drag.node.style.top);
+  try{await command('updateTableLayout',{tenantId:state.tenantId,branchId:state.branchId,tableId:drag.id,position:{x,y,rotation:0}});toast('Table position saved for the whole team.');}
+  catch(error){toast(error.message||'Unable to save table position.',true);render();}
 });
 
 if (new URLSearchParams(location.search).has('table') || new URLSearchParams(location.search).has('pickup') || new URLSearchParams(location.search).has('bill')) {
