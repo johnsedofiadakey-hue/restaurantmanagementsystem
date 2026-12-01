@@ -456,3 +456,9 @@ The guest flow supports equal or custom-amount shares for one unpaid dine-in ord
 
 This first slice does not yet combine multiple orders in one table session, allocate selected menu items, or let staff record an individual share as cash. Those require the guest-session and cashier workflows to be built.
 
+## 22. Current build status — named guest sessions and add-on orders
+
+Guests who order from a table QR/NFC link can create a named dining session. The browser stores an opaque session token; Firestore stores only its hash in the public token lookup. Server functions validate both the session token and the table token, bind the guest name and phone to that session, and attach orders to the session. Further orders from that guest are labeled as add-ons and appear in that guest's session order list. Waiter requests made during the session include the guest name.
+
+Other people at the same table can start separate named sessions. The current slice does not yet close sessions automatically, merge multiple guests' orders into one table bill, support seat assignment, or provide staff controls for managing active sessions.
+
