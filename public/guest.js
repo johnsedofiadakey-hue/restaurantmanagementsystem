@@ -6,7 +6,7 @@ const pickupSlug = new URLSearchParams(location.search).get('pickup') || '';
 const billToken = new URLSearchParams(location.search).get('bill') || '';
 const isPickup = Boolean(pickupSlug);
 const isBillShare = Boolean(billToken);
-const state = { menu: null, bill: null, session: null, cart: new Map(), category: 'All', busy: false, order: null, requestBusy: false, error: '', timer: null, pickupMode: 'ASAP', pickupSlotId: '', splitOpen: false, splitMode: 'EQUAL', splitCount: 2, splitShares: null, copiedBillToken: '' };
+const state = { menu: null, bill: null, session: null, cart: new Map(), category: 'All', busy: false, order: null, requestBusy: false, error: '', timer: null, pickupMode: 'ASAP', pickupSlotId: '', splitOpen: false, splitMode: 'EQUAL', splitCount: 2, splitShares: null, copiedBillToken: '', gameOpen: false, game: null, gameTimer: null };
 const escape = value => String(value ?? '').replace(/[&<>"']/g, ch => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch]));
 const money = value => `GH₵ ${(Number(value || 0) / 100).toLocaleString('en-GH', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 const diningSessionStorageKey = `kora-dining-session:${token.slice(0, 16)}`;
@@ -31,7 +31,7 @@ function render() {
     ${state.session&&!state.order&&state.session.orders?.length?`<section class="guest-session-orders"><strong>Your orders at Table ${escape(state.session.tableLabel||'')}</strong>${state.session.orders.map(row=>`<div><span>${escape(row.orderNumber)} · ${escape(row.status||'placed').replaceAll('_',' ')}</span><b>${money(row.totalPesewas)}</b></div>`).join('')}</section>`:''}<nav class="guest-categories">${categories.map(category => `<button class="${state.category===category?'selected':''}" data-category="${escape(category)}">${escape(category)}</button>`).join('')}</nav>
     <section class="guest-menu">${items.length ? items.map(item => `<article class="guest-item">${item.imageUrl ? `<img src="${escape(item.imageUrl)}" alt="${escape(item.name)}" loading="lazy" />` : `<div class="guest-item-placeholder">${escape(item.name.slice(0,1))}</div>`}<div class="guest-item-copy"><span>${escape(item.category || 'Menu')}</span><h2>${escape(item.name)}</h2>${item.description?`<p>${escape(item.description)}</p>`:''}<strong>${money(item.pricePesewas)}</strong></div><div class="guest-quantity">${state.cart.has(item.id)?`<button data-cart="minus" data-item="${escape(item.id)}" aria-label="Remove one">−</button><b>${state.cart.get(item.id)}</b>`:''}<button data-cart="plus" data-item="${escape(item.id)}" aria-label="Add ${escape(item.name)}">+</button></div></article>`).join('') : `<div class="guest-empty"><h2>Menu is being updated</h2><p>There are no published items in this category yet. Ask a team member for help.</p></div>`}</section>
     ${cartRows().length ? `<aside class="guest-cart"><div><strong>${cartRows().reduce((sum,row)=>sum+row.quantity,0)} items</strong><small>${money(total())}</small></div><button class="guest-button" data-guest="checkout">Review order</button></aside>` : ''}`}
-    <footer class="guest-footer">Powered by Kora Table · GH₵ · Ghana</footer></main>${state.checkoutOpen ? renderCheckout() : ''}${state.splitOpen ? renderSplitDialog() : ''}`;
+    <footer class="guest-footer">Powered by Kora Table · GH₵ · Ghana</footer></main>${state.checkoutOpen ? renderCheckout() : ''}${state.splitOpen ? renderSplitDialog() : ''}${state.gameOpen ? renderGame() : ''}`;
 }
 function renderCheckout() {
   const slots = state.menu?.pickup?.slots || [];
@@ -45,7 +45,20 @@ function renderOrder() {
   const splitPending = ['split_pending','partially_paid'].includes(order.paymentStatus);
   const pickupTime = order.pickupAt ? new Date(order.pickupAt).toLocaleString('en-GH',{weekday:'short',month:'short',day:'numeric',hour:'numeric',minute:'2-digit',timeZone:'Africa/Accra'}) : '';
   const sessionOrders = state.session?.orders || [];
-  return `<section class="guest-order-status"><span class="guest-eyebrow">${paid?'ORDER RECEIVED':splitPending?'BILL SPLIT':'PAYMENT STATUS'}</span><h2>${escape(order.orderNumber || 'Your order')}</h2><p>${paid?'The restaurant has received your order. Keep this screen open for updates.':splitPending?'Share the payment links with your group. Each person can approve their own MoMo prompt.':escape(order.paymentPromptText || 'Approve the Mobile Money prompt on your phone. We’re checking the payment status.')}</p>${isPickup&&pickupTime?`<p><strong>Pickup time:</strong> ${escape(pickupTime)}</p>`:''}<div class="guest-order-total"><span>${escape(order.status || 'pending_payment').replaceAll('_',' ')}</span><strong>${money(order.totalPesewas)}</strong></div>${sessionOrders.length?`<div class="guest-session-orders"><strong>Your table orders (${sessionOrders.length})</strong>${sessionOrders.map(row=>`<div><span>${escape(row.orderNumber)} · ${escape(row.status||'placed').replaceAll('_',' ')}</span><b>${money(row.totalPesewas)}</b></div>`).join('')}</div>`:''}${!paid&&!splitPending?`<button class="guest-button" data-guest="check-status">Check payment status</button>`:''}${!isPickup&&order.paymentStatus==='due'?`<button class="guest-button" data-guest="open-split">Split this bill</button>`:''}${!isPickup?`<button class="guest-button" data-guest="add-more">Add more to this table</button><button class="guest-text-button" data-guest="switch-guest">Switch guest</button>`:`<button class="guest-text-button" data-guest="new-order">Back to menu</button>`}</section>`;
+  return `<section class="guest-order-status"><span class="guest-eyebrow">${paid?'ORDER RECEIVED':splitPending?'BILL SPLIT':'PAYMENT STATUS'}</span><h2>${escape(order.orderNumber || 'Your order')}</h2><p>${paid?'The restaurant has received your order. Keep this screen open for updates.':splitPending?'Share the payment links with your group. Each person can approve their own MoMo prompt.':escape(order.paymentPromptText || 'Approve the Mobile Money prompt on your phone. We’re checking the payment status.')}</p>${isPickup&&pickupTime?`<p><strong>Pickup time:</strong> ${escape(pickupTime)}</p>`:''}<div class="guest-order-total"><span>${escape(order.status || 'pending_payment').replaceAll('_',' ')}</span><strong>${money(order.totalPesewas)}</strong></div>${sessionOrders.length?`<div class="guest-session-orders"><strong>Your table orders (${sessionOrders.length})</strong>${sessionOrders.map(row=>`<div><span>${escape(row.orderNumber)} · ${escape(row.status||'placed').replaceAll('_',' ')}</span><b>${money(row.totalPesewas)}</b></div>`).join('')}</div>`:''}<button class="guest-button game-launch" data-guest="play-game">${state.game?.completed?'Play another quick game':'Play while you wait'}</button>${!paid&&!splitPending?`<button class="guest-button" data-guest="check-status">Check payment status</button>`:''}${!isPickup&&order.paymentStatus==='due'?`<button class="guest-button" data-guest="open-split">Split this bill</button>`:''}${!isPickup?`<button class="guest-button" data-guest="add-more">Add more to this table</button><button class="guest-text-button" data-guest="switch-guest">Switch guest</button>`:`<button class="guest-text-button" data-guest="new-order">Back to menu</button>`}</section>`;
+}
+function makePlateGame() {
+  const symbols = ['🍕','🍔','🍰','🥤'];
+  const cards = [...symbols, ...symbols].map((symbol,id)=>({id,symbol}));
+  for(let i=cards.length-1;i>0;i--){const j=Math.floor(Math.random()*(i+1));[cards[i],cards[j]]=[cards[j],cards[i]];}
+  state.game={cards,flipped:[],matched:[],moves:0,seconds:0,completed:false,newBest:false,best:Number(localStorage.getItem(`kora-game-best:${state.session?.sessionId||state.order?.orderId}`)||0)};
+  startGameTimer();
+}
+function startGameTimer(){if(!state.gameOpen||state.game?.completed||state.gameTimer)return;state.gameTimer=setInterval(()=>{if(state.game){state.game.seconds++;render();}},1000);}
+function renderGame(){
+  const game=state.game;
+  if(!game)return '';
+  return `<div class="guest-modal-backdrop game-backdrop"><section class="plate-game"><button class="guest-close" data-game="close" aria-label="Close game">×</button><span class="guest-eyebrow">WHILE YOU WAIT</span><h2>Plate Match</h2><p>Find all four pairs. Your order keeps cooking while you play.</p><div class="game-stats"><span>${game.moves} moves</span><span>${Math.floor(game.seconds/60)}:${String(game.seconds%60).padStart(2,'0')}</span>${game.best?`<span>Best: ${game.best} moves</span>`:''}</div><div class="plate-grid">${game.cards.map((card,index)=>{const shown=game.flipped.includes(index)||game.matched.includes(index);return `<button class="plate-card ${shown?'revealed':''} ${game.matched.includes(index)?'matched':''}" data-game-card="${index}" aria-label="${shown?`Card ${index+1} ${card.symbol}`:`Hidden card ${index+1}`}" ${game.matched.includes(index)||game.flipped.includes(index)||game.completed?'disabled':''}>${shown?card.symbol:'?'}</button>`;}).join('')}</div>${game.completed?`<div class="game-win"><strong>All pairs matched!</strong><span>${game.moves} moves · ${Math.floor(game.seconds/60)}:${String(game.seconds%60).padStart(2,'0')}</span>${game.newBest?'<small>New personal best</small>':''}<button class="guest-button" data-game="again">Play again</button></div>`:`<small class="game-footnote">Just for fun. No points affect your bill or order.</small>`}</section></div>`;
 }
 function renderSplitDialog() {
   if (state.splitShares) return `<div class="guest-modal-backdrop"><section class="guest-checkout"><button class="guest-close" data-guest="close-split">×</button><span class="guest-eyebrow">BILL SPLIT CREATED</span><h2>Share the payment links</h2><p>Each person opens their secure link and pays their share with Paystack Mobile Money.</p>${state.splitShares.map((share,index)=>`<div class="bill-share-link"><div><strong>${escape(share.guestName)} · ${money(share.amountPesewas)}</strong><small>Order ${escape(state.order?.orderNumber||'')}</small></div><button class="secondary-button" data-copy-bill="${escape(share.token)}">${state.copiedBillToken===share.token?'Copied':'Copy link '+(index+1)}</button></div>`).join('')}<button class="guest-text-button" data-guest="close-split">Done</button></section></div>`;
@@ -153,6 +166,24 @@ app.addEventListener('change', event => {
   if (provider) provider.disabled = event.target.value !== 'MOMO';
 });
 app.addEventListener('click', async event => {
+  const gameControl=event.target.closest('[data-game]')?.dataset.game;
+  if(gameControl==='close'){state.gameOpen=false;if(state.gameTimer)clearInterval(state.gameTimer);state.gameTimer=null;render();return;}
+  if(gameControl==='again'){makePlateGame();render();return;}
+  const gameCard=event.target.closest('[data-game-card]');
+  if(gameCard&&state.game&&!state.game.completed){
+    const index=Number(gameCard.dataset.gameCard),game=state.game;
+    if(game.flipped.includes(index)||game.matched.includes(index)||game.flipped.length>=2)return;
+    game.flipped.push(index);
+    if(game.flipped.length===2){
+      game.moves++;
+      const [first,second]=game.flipped;
+      if(game.cards[first].symbol===game.cards[second].symbol){
+        game.matched.push(first,second);game.flipped=[];
+        if(game.matched.length===game.cards.length){game.completed=true;if(state.gameTimer)clearInterval(state.gameTimer);state.gameTimer=null;const key=`kora-game-best:${state.session?.sessionId||state.order?.orderId}`;if(!game.best||game.moves<game.best){game.best=game.moves;game.newBest=true;localStorage.setItem(key,String(game.moves));}}
+      }else{const activeGame=game;render();setTimeout(()=>{if(state.game===activeGame){state.game.flipped=[];render();}},700);return;}
+    }
+    render();return;
+  }
   const copyBill = event.target.closest('[data-copy-bill]');
   if (copyBill) { try { await navigator.clipboard.writeText(`${location.origin}/?bill=${encodeURIComponent(copyBill.dataset.copyBill)}`); state.copiedBillToken=copyBill.dataset.copyBill; render(); } catch { state.error='Could not copy the link. Try again or copy it from the browser address bar.'; render(); } return; }
   const category = event.target.closest('[data-category]');
@@ -162,6 +193,7 @@ app.addEventListener('click', async event => {
   const request = event.target.closest('[data-request]');
   if (request) { state.requestBusy=true; render(); try { await command('submitGuestServiceRequest',{tableToken:token,guestSessionToken:state.session?.sessionToken,requestType:request.dataset.request}); state.error='Your request was sent to the restaurant team.'; } catch(error){state.error=error.message||'Request could not be sent.';} state.requestBusy=false;render();return; }
   const action = event.target.closest('[data-guest]')?.dataset.guest;
+  if(action==='play-game'){state.gameOpen=true;if(!state.game||state.game.completed)makePlateGame();else startGameTimer();render();return;}
   if (action==='open-split') {state.splitOpen=true;state.splitShares=null;state.splitMode='EQUAL';state.splitCount=2;state.copiedBillToken='';state.error='';render();}
   if (action==='close-split') {state.splitOpen=false;state.splitShares=null;state.error='';render();}
   if (action==='add-more') {state.order=null;state.cart.clear();state.error='';render();}
