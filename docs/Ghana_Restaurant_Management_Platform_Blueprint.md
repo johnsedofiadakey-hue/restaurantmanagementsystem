@@ -444,3 +444,9 @@ Launch first in one branch with a small table group, then expand after staff can
 - [Paystack Ghana payment channels](https://paystack.com/docs/v2/gh/payments/channels)
 - [GRA E-VAT](https://gra.gov.gh/e-services/e-vat/)
 
+## 20. Current build status — pickup ordering
+
+The current codebase includes the first working pickup slice: a public restaurant pickup link, published/available menu loading, ASAP and scheduled pickup choices, Africa/Accra slot display, per-slot capacity, and owner controls for opening hours, lead time, interval, capacity, and scheduling horizon. A server-side Firestore transaction rechecks slot capacity while creating the order. Paystack MoMo orders reserve capacity while payment is pending; unpaid reservations expire after ten minutes and free the slot. A late successful payment is sent to a staff payment-review alert instead of silently creating an over-capacity kitchen ticket.
+
+Pay-at-counter pickup orders create kitchen station tickets and waiter alerts on submission. Paystack pickup orders create those records only after the signed webhook confirms payment. SMS receipt remains opt-in. The current implementation does not yet include prep-time estimation, pickup-ready SMS, refunds, order cancellation, collection-code verification, or staged release of future scheduled tickets to the kitchen. Those controls remain pilot follow-up work.
+
