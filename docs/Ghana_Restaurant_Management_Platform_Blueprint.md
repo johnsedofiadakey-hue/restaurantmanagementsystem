@@ -454,13 +454,13 @@ Pay-at-counter pickup orders create kitchen station tickets and waiter alerts on
 
 The guest flow supports equal or custom-amount shares for one unpaid dine-in order, with 2–10 named participants. The server validates the amounts against the order total and creates random, hashed bearer-token links for each participant. The organizer can open a prefilled WhatsApp chat to each participant or copy that person’s secure link. The organizer still confirms sending each WhatsApp message; the platform does not message guests automatically. Each participant opens their own link without signing into Kora Table, then pays their allocated amount through Ghana Mobile Money on Paystack using the participant phone and email entered by the organizer. Signed webhook confirmations update each share and the parent order’s partial or full paid amount; the waiter queue is alerted when all shares are paid. Each participant can opt into an SMS payment receipt.
 
-This first slice does not yet combine multiple orders in one table session, allocate selected menu items, or let staff record an individual share as cash. Those require the guest-session and cashier workflows to be built.
+The separate order-level bill split remains available. Table-wide billing across all guests and orders at one table is described in the following build-status section.
 
 ## 22. Current build status — named guest sessions and add-on orders
 
 Guests who order from a table QR/NFC link can create a named dining session. The browser stores an opaque session token; Firestore stores only its hash in the public token lookup. Server functions validate both the session token and the table token, bind the guest name and phone to that session, and attach orders to the session. Further orders from that guest are labeled as add-ons and appear in that guest's session order list. Waiter requests made during the session include the guest name.
 
-Other people at the same table can start separate named sessions. The current slice does not yet close sessions automatically, merge multiple guests' orders into one table bill, support seat assignment, or provide staff controls for managing active sessions.
+Other people at the same table can start separate named guest sessions. The table-session bill links those guest sessions together for table-wide settlement. Personal guest sessions do not yet have guest-facing close or seat-assignment controls.
 
 ## 23. Current build status — customer waiting game
 
@@ -471,4 +471,12 @@ The guest order status screen includes Plate Match, a short four-pair memory gam
 Owners and managers can switch the floor screen into edit mode, drag tables to normalized positions on a responsive floor canvas, and select multiple tables. The edit control updates the table label, seat count, round/square/rectangle shape, and dining area. Selected tables can be joined into a branch-scoped group or separated. Position and detail changes use membership-checked Firebase callable functions; group creation validates that 2–8 existing tables in the same branch are selected and that none already belongs to another group. Firestore listeners distribute updates to the other staff screens.
 
 The joined group is currently a floor-plan seating label and visual grouping. A later reservation or active dining-session workflow must use that group to treat joined tables as one party or combined bill; this build does not yet merge table orders, capacity, or bills.
+
+## 25. Current build status — table-session billing
+
+When a guest opens a named dine-in session, the backend associates it with the active service session for that physical table. Every later QR/NFC order from guests at that table joins the same table session, while each person’s own order history remains attributed to their name. A guest can view the unpaid counter orders from the table and create a shared bill for 2–10 people.
+
+The shared total can be divided equally, by custom participant amounts, or by assigning each whole order line to one participant. The server validates that custom amounts total exactly to the unpaid balance or that every line is assigned once. Each person receives a unique payment link and pays their share through Paystack MoMo. Paystack webhooks aggregate payments, mark the underlying orders paid when the full table bill is settled, alert staff, and close the active table session. Further orders are blocked while a table bill is being settled.
+
+This flow includes unpaid counter orders only. Orders already paid by Paystack are excluded; orders with a payment in progress must be resolved first. Cashier or manager can record an individual counter order as paid, and authorized staff can close a table session once all its orders are settled. Cash payment of an individual bill share, combined billing across visually joined tables, refunds, and recovery/cancellation of a partially paid table split remain follow-up work.
 
