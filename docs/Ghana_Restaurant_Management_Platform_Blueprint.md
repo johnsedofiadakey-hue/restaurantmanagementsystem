@@ -462,3 +462,7 @@ Guests who order from a table QR/NFC link can create a named dining session. The
 
 Other people at the same table can start separate named sessions. The current slice does not yet close sessions automatically, merge multiple guests' orders into one table bill, support seat assignment, or provide staff controls for managing active sessions.
 
+## 23. Current build status — customer waiting game
+
+The guest order status screen includes Plate Match, a short four-pair memory game available while a dine-in or pickup customer waits. It tracks moves and elapsed time, remembers the guest's best move count locally for the current session/order, and lets them replay. The game is optional and has no prize, discount, or effect on the order or bill. Scores are not sent to Firebase.
+
