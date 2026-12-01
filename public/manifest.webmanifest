@@ -1,0 +1,10 @@
+{
+  "name": "Kora Table Restaurant Operations",
+  "short_name": "Kora Table",
+  "description": "Restaurant operations, orders, and service alerts.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#f5f6f2",
+  "theme_color": "#10231e",
+  "icons": [{ "src": "/favicon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any maskable" }]
+}

@@ -1,0 +1,9 @@
+.firebase/
+.firebase-debug.log
+firebase-debug.log
+firebase-export-metadata.json
+node_modules/
+.DS_Store
+.env
+.env.*
+!.env.example

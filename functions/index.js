@@ -1,0 +1,400 @@
+'use strict';
+
+const crypto = require('node:crypto');
+const admin = require('firebase-admin');
+const { onCall, HttpsError } = require('firebase-functions/v2/https');
+const { onRequest } = require('firebase-functions/v2/https');
+const { onDocumentCreated } = require('firebase-functions/v2/firestore');
+const { onSchedule } = require('firebase-functions/v2/scheduler');
+const { defineSecret, defineString } = require('firebase-functions/params');
+
+admin.initializeApp();
+const db = admin.firestore();
+const REGION = 'europe-west4';
+const ROLE = Object.freeze({ OWNER: 'OWNER', MANAGER: 'MANAGER', CASHIER: 'CASHIER', WAITER: 'WAITER', KITCHEN: 'KITCHEN', MENU_EDITOR: 'MENU_EDITOR' });
+const PAYSTACK_SECRET_KEY = defineSecret('PAYSTACK_SECRET_KEY');
+const PAYSTACK_WEBHOOK_SECRET = defineSecret('PAYSTACK_WEBHOOK_SECRET');
+const MNOTIFY_API_KEY = defineSecret('MNOTIFY_API_KEY');
+const MNOTIFY_SENDER_ID = defineString('MNOTIFY_SENDER_ID');
+
+function requireUser(request) {
+  if (!request.auth?.uid) throw new HttpsError('unauthenticated', 'Sign in to continue.');
+  return request.auth.uid;
+}
+function cleanText(value, field, max = 100) {
+  if (typeof value !== 'string' || !value.trim() || value.trim().length > max) {
+    throw new HttpsError('invalid-argument', `${field} is required and must be under ${max} characters.`);
+  }
+  return value.trim();
+}
+function branchRef(tenantId, branchId) {
+  if (![tenantId, branchId].every(value => typeof value === 'string' && /^[A-Za-z0-9_-]{1,128}$/.test(value))) {
+    throw new HttpsError('invalid-argument', 'Invalid restaurant or branch identifier.');
+  }
+  return db.doc(`tenants/${tenantId}/branches/${branchId}`);
+}
+function safeId(value, field) {
+  if (typeof value !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(value)) throw new HttpsError('invalid-argument', `${field} is invalid.`);
+  return value;
+}
+async function requireMembership(uid, tenantId, branchId, allowedRoles = []) {
+  const ref = db.doc(`tenants/${tenantId}/memberships/${uid}`);
+  const snap = await ref.get();
+  if (!snap.exists || snap.get('active') !== true || !snap.get('branchIds')?.includes(branchId)) {
+    throw new HttpsError('permission-denied', 'You do not have access to this branch.');
+  }
+  const role = snap.get('role');
+  if (allowedRoles.length && !allowedRoles.includes(role)) {
+    throw new HttpsError('permission-denied', 'Your role cannot perform this action.');
+  }
+  return { ref, data: snap.data(), role };
+}
+function newId() { return db.collection('_ids').doc().id; }
+function slugify(value) {
+  return value.toLowerCase().normalize('NFKD').replace(/[\u0300-\u036f]/g, '').replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 48) || 'restaurant';
+}
+
+exports.bootstrapRestaurant = onCall({ region: REGION, maxInstances: 10 }, async request => {
+  const uid = requireUser(request);
+  const emailVerified = request.auth.token.email_verified === true;
+  if (!emailVerified) throw new HttpsError('failed-precondition', 'Verify your email before creating a restaurant workspace.');
+  const restaurantName = cleanText(request.data?.restaurantName, 'Restaurant name', 100);
+  const branchName = cleanText(request.data?.branchName, 'Branch name', 80);
+  const address = typeof request.data?.address === 'string' ? request.data.address.trim().slice(0, 180) : '';
+  const tenantId = newId();
+  const branchId = newId();
+  const now = admin.firestore.FieldValue.serverTimestamp();
+  const batch = db.batch();
+  const tenantRef = db.doc(`tenants/${tenantId}`);
+  const branch = branchRef(tenantId, branchId);
+  const membership = db.doc(`tenants/${tenantId}/memberships/${uid}`);
+  const userMembership = db.doc(`users/${uid}/memberships/${tenantId}`);
+  const publicProfile = db.doc(`publicRestaurants/${slugify(restaurantName)}-${tenantId.slice(0, 6)}`);
+  batch.create(tenantRef, { name: restaurantName, slug: `${slugify(restaurantName)}-${tenantId.slice(0, 6)}`, status: 'active', createdAt: now, createdBy: uid, currency: 'GHS' });
+  batch.create(branch, { name: branchName, address, timezone: 'Africa/Accra', currency: 'GHS', status: 'active', serviceChannels: { dineIn: true, pickup: false }, createdAt: now, updatedAt: now });
+  batch.create(membership, { uid, email: request.auth.token.email || '', displayName: request.auth.token.name || '', role: ROLE.OWNER, branchIds: [branchId], active: true, createdAt: now });
+  batch.create(userMembership, { tenantId, tenantName: restaurantName, role: ROLE.OWNER, branchIds: [branchId], active: true, createdAt: now });
+  batch.create(publicProfile, { tenantId, branchId, name: restaurantName, branchName, published: false, createdAt: now });
+  await batch.commit();
+  return { tenantId, branchId, tenantName: restaurantName, branchName };
+});
+
+exports.createTable = onCall({ region: REGION, maxInstances: 20 }, async request => {
+  const uid = requireUser(request);
+  const { tenantId, branchId } = request.data || {};
+  const label = cleanText(request.data?.label, 'Table label', 24);
+  const shape = ['round', 'square', 'rectangle'].includes(request.data?.shape) ? request.data.shape : 'round';
+  const seatCount = Math.max(1, Math.min(24, Number(request.data?.seatCount) || 2));
+  const area = cleanText(request.data?.area || 'Main room', 'Area', 60);
+  await requireMembership(uid, tenantId, branchId, [ROLE.OWNER, ROLE.MANAGER]);
+  const tableId = newId();
+  const token = crypto.randomBytes(32).toString('base64url');
+  const tokenHash = crypto.createHash('sha256').update(token).digest('hex');
+  const now = admin.firestore.FieldValue.serverTimestamp();
+  const batch = db.batch();
+  batch.create(branchRef(tenantId, branchId).collection('tables').doc(tableId), {
+    label, shape, seatCount, area, status: 'available', enabled: true,
+    position: { x: Number(request.data?.x) || 0, y: Number(request.data?.y) || 0, rotation: 0 },
+    createdAt: now, updatedAt: now, createdBy: uid,
+  });
+  batch.create(db.doc(`publicTableTokens/${tokenHash}`), { tenantId, branchId, tableId, active: true, createdAt: now });
+  await batch.commit();
+  return { tableId, tableToken: token, guestUrl: `${request.data?.guestBaseUrl || ''}/?table=${encodeURIComponent(token)}` };
+});
+
+exports.acknowledgeServiceRequest = onCall({ region: REGION, maxInstances: 30 }, async request => {
+  const uid = requireUser(request);
+  const { tenantId, branchId, requestId } = request.data || {};
+  const membership = await requireMembership(uid, tenantId, branchId, [ROLE.OWNER, ROLE.MANAGER, ROLE.WAITER]);
+  const ref = branchRef(tenantId, branchId).collection('serviceRequests').doc(cleanText(requestId, 'Request ID', 100));
+  await db.runTransaction(async transaction => {
+    const snap = await transaction.get(ref);
+    if (!snap.exists) throw new HttpsError('not-found', 'Request not found.');
+    if (!['new', 'escalated'].includes(snap.get('status'))) return;
+    transaction.update(ref, { status: 'acknowledged', acknowledgedBy: uid, acknowledgedByName: membership.data.displayName || request.auth.token.name || 'Staff', acknowledgedAt: admin.firestore.FieldValue.serverTimestamp(), updatedAt: admin.firestore.FieldValue.serverTimestamp() });
+    transaction.set(branchRef(tenantId, branchId).collection('supervisorAlerts').doc(ref.id), { requestId: ref.id, status: 'acknowledged', acknowledgedBy: uid, acknowledgedAt: admin.firestore.FieldValue.serverTimestamp() }, { merge: true });
+  });
+  return { ok: true };
+});
+
+exports.updateKitchenTicket = onCall({ region: REGION, maxInstances: 30 }, async request => {
+  const uid = requireUser(request);
+  const { tenantId, branchId, ticketId, status } = request.data || {};
+  await requireMembership(uid, tenantId, branchId, [ROLE.OWNER, ROLE.MANAGER, ROLE.KITCHEN, ROLE.WAITER]);
+  if (!['acknowledged', 'preparing', 'ready', 'collected', 'recalled'].includes(status)) {
+    throw new HttpsError('invalid-argument', 'Unsupported kitchen ticket status.');
+  }
+  const ref = branchRef(tenantId, branchId).collection('kitchenTickets').doc(cleanText(ticketId, 'Ticket ID', 100));
+  await db.runTransaction(async transaction => {
+    const snap = await transaction.get(ref);
+    if (!snap.exists) throw new HttpsError('not-found', 'Kitchen ticket not found.');
+    transaction.update(ref, { status, updatedAt: admin.firestore.FieldValue.serverTimestamp(), updatedBy: uid, ...(status === 'ready' ? { readyAt: admin.firestore.FieldValue.serverTimestamp() } : {}) });
+  });
+  return { ok: true };
+});
+
+exports.setMenuAvailability = onCall({ region: REGION, maxInstances: 20 }, async request => {
+  const uid = requireUser(request);
+  const { tenantId, branchId, itemId, available } = request.data || {};
+  await requireMembership(uid, tenantId, branchId, [ROLE.OWNER, ROLE.MANAGER, ROLE.MENU_EDITOR]);
+  if (typeof available !== 'boolean') throw new HttpsError('invalid-argument', 'Availability must be true or false.');
+  const ref = branchRef(tenantId, branchId).collection('menuItems').doc(cleanText(itemId, 'Menu item ID', 100));
+  await ref.update({ available, updatedAt: admin.firestore.FieldValue.serverTimestamp(), updatedBy: uid });
+  return { ok: true };
+});
+
+exports.createMenuItem = onCall({ region: REGION, maxInstances: 20 }, async request => {
+  const uid = requireUser(request);
+  const { tenantId, branchId } = request.data || {};
+  await requireMembership(uid, tenantId, branchId, [ROLE.OWNER, ROLE.MANAGER, ROLE.MENU_EDITOR]);
+  const name = cleanText(request.data?.name, 'Item name', 100);
+  const category = cleanText(request.data?.category, 'Category', 60);
+  const stationId = cleanText(request.data?.stationId || 'hot-kitchen', 'Kitchen station', 60);
+  const pricePesewas = Number(request.data?.pricePesewas);
+  if (!Number.isSafeInteger(pricePesewas) || pricePesewas < 0) throw new HttpsError('invalid-argument', 'Price must be a non-negative integer amount in pesewas.');
+  const itemId = newId();
+  await branchRef(tenantId, branchId).collection('menuItems').doc(itemId).create({
+    name, category, stationId, pricePesewas, currency: 'GHS', available: true, published: false,
+    modifierGroupIds: [], dietaryTags: [], imageUrl: '', createdAt: admin.firestore.FieldValue.serverTimestamp(), updatedAt: admin.firestore.FieldValue.serverTimestamp(), createdBy: uid,
+  });
+  return { itemId };
+});
+
+async function resolveGuestTable(tableToken) {
+  if (typeof tableToken !== 'string' || tableToken.length < 32 || tableToken.length > 100) throw new HttpsError('invalid-argument', 'The table QR/NFC code is invalid.');
+  const tokenHash = crypto.createHash('sha256').update(tableToken).digest('hex');
+  const tokenSnap = await db.doc(`publicTableTokens/${tokenHash}`).get();
+  if (!tokenSnap.exists || tokenSnap.get('active') !== true) throw new HttpsError('not-found', 'This table code is inactive. Ask a staff member for help.');
+  const token = tokenSnap.data();
+  const ref = branchRef(token.tenantId, token.branchId);
+  const [branchSnap, tableSnap, restaurantQuery] = await Promise.all([
+    ref.get(), ref.collection('tables').doc(safeId(token.tableId, 'Table ID')).get(),
+    db.collection('publicRestaurants').where('tenantId', '==', token.tenantId).where('branchId', '==', token.branchId).where('published', '==', true).limit(1).get(),
+  ]);
+  if (!branchSnap.exists || branchSnap.get('status') !== 'active' || !tableSnap.exists || tableSnap.get('enabled') !== true || restaurantQuery.empty) {
+    throw new HttpsError('failed-precondition', 'This restaurant is not accepting digital orders right now.');
+  }
+  return { token, branch: branchSnap.data(), table: { id: tableSnap.id, ...tableSnap.data() }, restaurant: restaurantQuery.docs[0].data() };
+}
+
+exports.getGuestMenu = onCall({ region: REGION, maxInstances: 30 }, async request => {
+  const resolved = await resolveGuestTable(request.data?.tableToken);
+  const menuSnap = await branchRef(resolved.token.tenantId, resolved.token.branchId).collection('menuItems').where('published', '==', true).where('available', '==', true).get();
+  const menuItems = menuSnap.docs.map(doc => {
+    const data = doc.data();
+    return { id: doc.id, name: data.name, description: data.description || '', category: data.category, pricePesewas: data.pricePesewas, imageUrl: data.imageUrl || '', dietaryTags: data.dietaryTags || [] };
+  });
+  return { restaurantName: resolved.restaurant.name, branchName: resolved.branch.name, table: { id: resolved.table.id, label: resolved.table.label, seatCount: resolved.table.seatCount }, currency: 'GHS', menuItems };
+});
+
+exports.submitGuestOrder = onCall({ region: REGION, maxInstances: 40 }, async request => {
+  const tableToken = request.data?.tableToken;
+  const guestName = cleanText(request.data?.guestName, 'Your name', 80);
+  const phone = cleanText(request.data?.phone, 'Phone number', 20).replace(/[\s()-]/g, '');
+  const email = typeof request.data?.email === 'string' ? request.data.email.trim().toLowerCase() : '';
+  if (!/^\+?[0-9]{9,15}$/.test(phone)) throw new HttpsError('invalid-argument', 'Enter a valid phone number.');
+  const paymentMethod = request.data?.paymentMethod;
+  if (!['CASH', 'MOMO'].includes(paymentMethod)) throw new HttpsError('invalid-argument', 'Choose cash or Mobile Money.');
+  if (paymentMethod === 'MOMO' && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) throw new HttpsError('invalid-argument', 'A valid email address is required to start the Paystack Mobile Money payment.');
+  const note = typeof request.data?.note === 'string' ? request.data.note.trim().slice(0, 400) : '';
+  const smsOptIn = request.data?.smsOptIn === true;
+  const items = request.data?.items;
+  if (!Array.isArray(items) || !items.length || items.length > 30) throw new HttpsError('invalid-argument', 'Add at least one item to your order.');
+  const resolved = await resolveGuestTable(tableToken);
+  const menuRef = branchRef(resolved.token.tenantId, resolved.token.branchId).collection('menuItems');
+  const quantities = new Map();
+  for (const item of items) {
+    const id = safeId(item?.itemId, 'Menu item ID');
+    const qty = Number(item?.quantity);
+    if (!Number.isInteger(qty) || qty < 1 || qty > 20) throw new HttpsError('invalid-argument', 'Item quantity must be between 1 and 20.');
+    quantities.set(id, (quantities.get(id) || 0) + qty);
+  }
+  const itemSnaps = await Promise.all([...quantities.keys()].map(id => menuRef.doc(id).get()));
+  const lineItems = [];
+  let totalPesewas = 0;
+  for (const snap of itemSnaps) {
+    if (!snap.exists || snap.get('published') !== true || snap.get('available') !== true) throw new HttpsError('failed-precondition', 'One of the items is no longer available. Refresh the menu and try again.');
+    const quantity = quantities.get(snap.id);
+    const pricePesewas = snap.get('pricePesewas');
+    if (!Number.isSafeInteger(pricePesewas) || pricePesewas < 0) throw new HttpsError('failed-precondition', 'A menu item has an invalid price. Contact the restaurant.');
+    totalPesewas += quantity * pricePesewas;
+    lineItems.push({ itemId: snap.id, name: snap.get('name'), category: snap.get('category') || '', stationId: snap.get('stationId') || 'hot-kitchen', quantity, unitPricePesewas: pricePesewas, lineTotalPesewas: quantity * pricePesewas });
+  }
+  if (!Number.isSafeInteger(totalPesewas) || totalPesewas < 1) throw new HttpsError('failed-precondition', 'Order total is invalid.');
+  const orderId = newId();
+  const orderNumber = `KT-${Date.now().toString(36).toUpperCase()}-${crypto.randomBytes(2).toString('hex').toUpperCase()}`;
+  const status = paymentMethod === 'CASH' ? 'placed' : 'pending_payment';
+  const order = {
+    orderNumber, fulfillmentType: 'DINE_IN', guestName, phone, email, tableId: resolved.table.id, tableLabel: resolved.table.label,
+    guestNote: note, smsOptIn, items: lineItems, totalPesewas, currency: 'GHS', paymentMethod, paymentStatus: paymentMethod === 'CASH' ? 'due' : 'pending',
+    status, createdAt: admin.firestore.FieldValue.serverTimestamp(), updatedAt: admin.firestore.FieldValue.serverTimestamp(), source: 'TABLE_QR_NFC',
+  };
+  const batch = db.batch();
+  const orderRef = branchRef(resolved.token.tenantId, resolved.token.branchId).collection('orders').doc(orderId);
+  batch.create(orderRef, order);
+  if (paymentMethod === 'CASH') {
+    const grouped = new Map();
+    for (const item of lineItems) grouped.set(item.stationId, [...(grouped.get(item.stationId) || []), item]);
+    for (const [stationId, ticketItems] of grouped) {
+      batch.create(branchRef(resolved.token.tenantId, resolved.token.branchId).collection('kitchenTickets').doc(`${orderId}_${stationId}`), {
+        orderId, orderNumber, fulfillmentType: 'DINE_IN', tableId: resolved.table.id, tableLabel: resolved.table.label,
+        guestName, stationId, items: ticketItems, status: 'new', createdAt: admin.firestore.FieldValue.serverTimestamp(), updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+      });
+    }
+    batch.create(branchRef(resolved.token.tenantId, resolved.token.branchId).collection('serviceRequests').doc(`${orderId}_waiter`), {
+      requestType: 'NEW_ORDER', note: `New QR order ${orderNumber} is ready in the kitchen.`, guestName, tableId: resolved.table.id, tableLabel: resolved.table.label, status: 'new', source: 'ORDER', orderId, createdAt: admin.firestore.FieldValue.serverTimestamp(), updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+    });
+    if (smsOptIn) batch.create(branchRef(resolved.token.tenantId, resolved.token.branchId).collection('smsOutbox').doc(`${orderId}_received`), { phone, message: `Hi ${guestName}, we received order ${orderNumber} at ${resolved.restaurant.name}. Total: GH₵ ${(totalPesewas/100).toFixed(2)}.`, status: 'queued', purpose: 'ORDER_RECEIVED', createdAt: admin.firestore.FieldValue.serverTimestamp() });
+  }
+  await batch.commit();
+  return { orderId, orderNumber, totalPesewas, currency: 'GHS', paymentMethod, status };
+});
+
+exports.submitGuestServiceRequest = onCall({ region: REGION, maxInstances: 30 }, async request => {
+  const resolved = await resolveGuestTable(request.data?.tableToken);
+  const requestType = cleanText(request.data?.requestType, 'Request type', 40);
+  if (!['WAITER', 'BILL', 'WATER', 'CUTLERY', 'CLEANING', 'OTHER'].includes(requestType)) throw new HttpsError('invalid-argument', 'Unsupported request type.');
+  const note = typeof request.data?.note === 'string' ? request.data.note.trim().slice(0, 240) : '';
+  const ref = branchRef(resolved.token.tenantId, resolved.token.branchId).collection('serviceRequests').doc();
+  await ref.create({ requestType, note, tableId: resolved.table.id, tableLabel: resolved.table.label, status: 'new', source: 'GUEST_QR_NFC', createdAt: admin.firestore.FieldValue.serverTimestamp(), updatedAt: admin.firestore.FieldValue.serverTimestamp() });
+  return { requestId: ref.id };
+});
+
+exports.getGuestOrderStatus = onCall({ region: REGION, maxInstances: 30 }, async request => {
+  const resolved = await resolveGuestTable(request.data?.tableToken);
+  const orderId = safeId(request.data?.orderId, 'Order ID');
+  const snap = await branchRef(resolved.token.tenantId, resolved.token.branchId).collection('orders').doc(orderId).get();
+  if (!snap.exists || snap.get('tableId') !== resolved.table.id) throw new HttpsError('not-found', 'Order not found for this table.');
+  return { orderNumber: snap.get('orderNumber'), status: snap.get('status'), paymentStatus: snap.get('paymentStatus'), totalPesewas: snap.get('totalPesewas'), updatedAt: snap.get('updatedAt')?.toDate?.()?.toISOString?.() || null };
+});
+
+exports.publishMenuItem = onCall({ region: REGION, maxInstances: 20 }, async request => {
+  const uid = requireUser(request);
+  const { tenantId, branchId, itemId, published } = request.data || {};
+  await requireMembership(uid, tenantId, branchId, [ROLE.OWNER, ROLE.MANAGER, ROLE.MENU_EDITOR]);
+  if (typeof published !== 'boolean') throw new HttpsError('invalid-argument', 'Published must be true or false.');
+  await branchRef(tenantId, branchId).collection('menuItems').doc(safeId(itemId, 'Menu item ID')).update({ published, updatedAt: admin.firestore.FieldValue.serverTimestamp(), updatedBy: uid });
+  return { ok: true };
+});
+
+exports.publishRestaurant = onCall({ region: REGION, maxInstances: 10 }, async request => {
+  const uid = requireUser(request);
+  const { tenantId, branchId, published } = request.data || {};
+  await requireMembership(uid, tenantId, branchId, [ROLE.OWNER, ROLE.MANAGER]);
+  if (typeof published !== 'boolean') throw new HttpsError('invalid-argument', 'Published must be true or false.');
+  const profile = await db.collection('publicRestaurants').where('tenantId', '==', tenantId).where('branchId', '==', branchId).limit(1).get();
+  if (profile.empty) throw new HttpsError('not-found', 'Restaurant public profile is missing.');
+  const batch = db.batch();
+  batch.update(profile.docs[0].ref, { published, updatedAt: admin.firestore.FieldValue.serverTimestamp() });
+  batch.update(branchRef(tenantId, branchId), { publicMenuPublished: published, updatedAt: admin.firestore.FieldValue.serverTimestamp() });
+  await batch.commit();
+  return { published };
+});
+
+exports.initializePaystackMomo = onCall({ region: REGION, maxInstances: 20, secrets: [PAYSTACK_SECRET_KEY] }, async request => {
+  const orderId = safeId(request.data?.orderId, 'Order ID');
+  const tableToken = request.data?.tableToken;
+  const resolved = await resolveGuestTable(tableToken);
+  const orderRef = branchRef(resolved.token.tenantId, resolved.token.branchId).collection('orders').doc(orderId);
+  const orderSnap = await orderRef.get();
+  if (!orderSnap.exists || orderSnap.get('paymentMethod') !== 'MOMO' || orderSnap.get('paymentStatus') !== 'pending') throw new HttpsError('failed-precondition', 'This order is not awaiting Mobile Money payment.');
+  const order = orderSnap.data();
+  if (!['mtn', 'atl', 'vod'].includes(request.data?.provider || 'mtn')) throw new HttpsError('invalid-argument', 'Choose a supported Ghana Mobile Money network.');
+  const reference = `kt_${orderId}_${crypto.randomBytes(4).toString('hex')}`;
+  const response = await fetch('https://api.paystack.co/charge', {
+    method: 'POST', headers: { Authorization: `Bearer ${PAYSTACK_SECRET_KEY.value()}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ email: order.email, amount: order.totalPesewas, currency: 'GHS', reference, mobile_money: { phone: order.phone, provider: request.data?.provider || 'mtn' }, metadata: { orderId, tenantId: resolved.token.tenantId, branchId: resolved.token.branchId, source: 'kora_table' } }),
+  });
+  const result = await response.json();
+  if (!response.ok || !result.status) throw new HttpsError('unavailable', result.message || 'Paystack could not start the Mobile Money prompt.');
+  await orderRef.update({ paymentReference: reference, paymentPromptText: result.data.display_text || '', paymentPromptStartedAt: admin.firestore.FieldValue.serverTimestamp(), updatedAt: admin.firestore.FieldValue.serverTimestamp() });
+  return { reference, status: result.data.status || 'pay_offline', message: result.data.display_text || result.message || 'Approve the prompt on your phone.' };
+});
+
+exports.paystackWebhook = onRequest({ region: REGION, maxInstances: 10, secrets: [PAYSTACK_SECRET_KEY, PAYSTACK_WEBHOOK_SECRET] }, async (req, res) => {
+  if (req.method !== 'POST') return res.status(405).send('Method not allowed');
+  const signature = req.get('paystack-signature') || '';
+  let validSignature = false;
+  if (signature.startsWith('t=')) {
+    const parts = Object.fromEntries(signature.split(',').map(part => part.trim().split(/=(.*)/s).slice(0, 2)));
+    const timestamp = Number(parts.t);
+    if (Number.isFinite(timestamp) && Math.abs(Date.now() / 1000 - timestamp) <= 300) {
+      const expected = crypto.createHmac('sha512', PAYSTACK_WEBHOOK_SECRET.value()).update(`${parts.t}.${req.rawBody.toString('utf8')}`).digest();
+      const candidates = signature.split(',').map(part => part.trim()).filter(part => part.startsWith('v1=')).map(part => part.slice(3).split(':').at(-1));
+      validSignature = candidates.some(candidate => {
+        if (!/^[0-9a-f]{128}$/i.test(candidate)) return false;
+        const provided = Buffer.from(candidate, 'hex');
+        return provided.length === expected.length && crypto.timingSafeEqual(provided, expected);
+      });
+    }
+  } else {
+    const legacy = req.get('x-paystack-signature') || '';
+    if (/^[0-9a-f]{128}$/i.test(legacy)) {
+      const expected = crypto.createHmac('sha512', PAYSTACK_SECRET_KEY.value()).update(req.rawBody).digest();
+      const provided = Buffer.from(legacy, 'hex');
+      validSignature = provided.length === expected.length && crypto.timingSafeEqual(provided, expected);
+    }
+  }
+  if (!validSignature) return res.status(401).send('Invalid signature');
+  const event = req.body;
+  const meta = event?.data?.metadata || {};
+  if (event?.event !== 'charge.success' || !event?.data?.reference?.startsWith('kt_') || !meta.orderId) return res.status(200).send('Ignored');
+  const orderId = meta.orderId;
+  try {
+    const ref = branchRef(safeId(meta.tenantId, 'Tenant ID'), safeId(meta.branchId, 'Branch ID'));
+    const orderRef = ref.collection('orders').doc(safeId(orderId, 'Order ID'));
+    await db.runTransaction(async transaction => {
+      const snap = await transaction.get(orderRef);
+      if (!snap.exists || snap.get('paymentReference') !== event.data.reference) return;
+      if (Number(event.data.amount) !== snap.get('totalPesewas') || event.data.currency !== 'GHS') throw new Error('Payment amount/currency mismatch');
+      if (snap.get('paymentStatus') === 'succeeded') return;
+      transaction.update(orderRef, { paymentStatus: 'succeeded', status: 'placed', paidAt: admin.firestore.FieldValue.serverTimestamp(), paystackTransactionId: String(event.data.id), updatedAt: admin.firestore.FieldValue.serverTimestamp() });
+      const order = snap.data();
+      const grouped = new Map();
+      for (const item of order.items || []) grouped.set(item.stationId || 'hot-kitchen', [...(grouped.get(item.stationId || 'hot-kitchen') || []), item]);
+      for (const [stationId, ticketItems] of grouped) {
+        const ticketRef = ref.collection('kitchenTickets').doc(`${orderId}_${stationId}`);
+        transaction.create(ticketRef, { orderId, orderNumber: order.orderNumber, fulfillmentType: order.fulfillmentType, tableId: order.tableId, tableLabel: order.tableLabel, guestName: order.guestName, stationId, items: ticketItems, status: 'new', createdAt: admin.firestore.FieldValue.serverTimestamp(), updatedAt: admin.firestore.FieldValue.serverTimestamp() });
+      }
+      transaction.create(ref.collection('serviceRequests').doc(`${orderId}_waiter`), { requestType: 'NEW_ORDER', note: `New QR order ${order.orderNumber} is paid and ready in the kitchen.`, guestName: order.guestName, tableId: order.tableId, tableLabel: order.tableLabel, status: 'new', source: 'ORDER', orderId, createdAt: admin.firestore.FieldValue.serverTimestamp(), updatedAt: admin.firestore.FieldValue.serverTimestamp() });
+      if (order.smsOptIn) transaction.create(ref.collection('smsOutbox').doc(`${orderId}_received`), { phone: order.phone, message: `Hi ${order.guestName}, we received order ${order.orderNumber}. Total: GH₵ ${(order.totalPesewas/100).toFixed(2)}.`, status: 'queued', purpose: 'ORDER_RECEIVED', createdAt: admin.firestore.FieldValue.serverTimestamp() });
+    });
+    return res.status(200).send('OK');
+  } catch (error) {
+    console.error('Paystack webhook processing failed', error);
+    return res.status(500).send('Webhook processing failed');
+  }
+});
+
+exports.sendMnotifySms = onDocumentCreated({ document: 'tenants/{tenantId}/branches/{branchId}/smsOutbox/{messageId}', region: REGION, maxInstances: 10, secrets: [MNOTIFY_API_KEY] }, async event => {
+  const ref = event.data.ref;
+  const data = event.data.data();
+  if (data.status !== 'queued' || !data.phone || !data.message) return;
+  const sender = MNOTIFY_SENDER_ID.value().trim();
+  if (!sender || sender.length > 11) throw new Error('Set an approved mNotify sender ID (maximum 11 characters).');
+  const recipient = String(data.phone).replace(/[\s()-]/g, '');
+  const url = new URL('https://api.mnotify.com/api/sms/quick');
+  url.searchParams.set('key', MNOTIFY_API_KEY.value());
+  const response = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ recipient: [recipient], sender, message: String(data.message).slice(0, 600), is_schedule: false, schedule_date: '' }) });
+  const result = await response.json();
+  if (!response.ok || result.status !== 'success') {
+    await ref.update({ status: 'failed', errorCode: String(result.code || response.status), failedAt: admin.firestore.FieldValue.serverTimestamp() });
+    console.error('mNotify rejected an SMS outbox message', { messageId: event.params.messageId, code: result.code || response.status });
+    return;
+  }
+  await ref.update({ status: 'sent', providerCampaignId: result.summary?._id || '', sentAt: admin.firestore.FieldValue.serverTimestamp() });
+});
+
+exports.escalateUnansweredRequests = onSchedule({ schedule: 'every 1 minutes', timeZone: 'Africa/Accra', region: REGION, maxInstances: 1 }, async () => {
+  const cutoff = admin.firestore.Timestamp.fromMillis(Date.now() - 4 * 60 * 1000);
+  const pending = await db.collectionGroup('serviceRequests').where('status', '==', 'new').where('createdAt', '<=', cutoff).limit(250).get();
+  for (const snap of pending.docs) {
+    await db.runTransaction(async transaction => {
+      const fresh = await transaction.get(snap.ref);
+      if (!fresh.exists || fresh.get('status') !== 'new') return;
+      const branch = snap.ref.parent.parent;
+      transaction.update(snap.ref, { status: 'escalated', escalatedAt: admin.firestore.FieldValue.serverTimestamp(), updatedAt: admin.firestore.FieldValue.serverTimestamp() });
+      transaction.set(branch.collection('supervisorAlerts').doc(snap.id), { requestId: snap.id, tableLabel: fresh.get('tableLabel') || '', requestType: fresh.get('requestType') || 'REQUEST', status: 'unacknowledged', createdAt: admin.firestore.FieldValue.serverTimestamp() });
+    });
+  }
+});

@@ -1,0 +1,46 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function signedIn() {
+      return request.auth != null;
+    }
+
+    function membership(tenantId) {
+      return get(/databases/$(database)/documents/tenants/$(tenantId)/memberships/$(request.auth.uid));
+    }
+
+    function canReadBranch(tenantId, branchId) {
+      return signedIn()
+        && membership(tenantId).data.active == true
+        && branchId in membership(tenantId).data.branchIds;
+    }
+
+    match /users/{userId}/memberships/{tenantId} {
+      allow read: if signedIn() && request.auth.uid == userId;
+      allow write: if false;
+    }
+
+    match /tenants/{tenantId}/memberships/{userId} {
+      allow read: if signedIn() && request.auth.uid == userId;
+      allow write: if false;
+    }
+
+    match /tenants/{tenantId}/branches/{branchId}/{document=**} {
+      allow read: if canReadBranch(tenantId, branchId);
+      allow write: if false;
+    }
+
+    // Guest-facing projections are callable/API-served; do not expose private branch data.
+    match /publicRestaurants/{slug} {
+      allow read: if resource.data.published == true;
+      allow write: if false;
+    }
+    match /publicTableTokens/{tokenHash} {
+      allow read, write: if false;
+    }
+
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
