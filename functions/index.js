@@ -285,6 +285,27 @@ async function resolveDiningSession(rawToken) {
   return { access, sessionRef, session: sessionSnap.data() };
 }
 
+async function reserveActiveTableSession(transaction, branch, table) {
+  const activeRef = branch.collection('activeTableSessions').doc(table.id);
+  const activeSnap = await transaction.get(activeRef);
+  if (activeSnap.exists && activeSnap.get('tableSessionId')) {
+    const tableSessionId = safeId(activeSnap.get('tableSessionId'), 'Table session ID');
+    const sessionRef = branch.collection('tableSessions').doc(tableSessionId);
+    const sessionSnap = await transaction.get(sessionRef);
+    if (sessionSnap.exists && sessionSnap.get('status') === 'billing') throw new HttpsError('failed-precondition', 'This table is settling its bill. Ask staff for help before adding another order.');
+    if (sessionSnap.exists && sessionSnap.get('status') === 'open') return { id: tableSessionId, ref: sessionRef, activeRef, isNew: false, data: sessionSnap.data() };
+  }
+  return { id: newId(), ref: null, activeRef, isNew: true, data: { tableId: table.id, tableLabel: table.label, status: 'open', orderCount: 0, totalOrderPesewas: 0 } };
+}
+
+function writeNewTableSession(transaction, branch, tableSession, uid = '', orderTotalPesewas = 0) {
+  if (!tableSession.isNew) return;
+  const now = admin.firestore.FieldValue.serverTimestamp();
+  const sessionRef = branch.collection('tableSessions').doc(tableSession.id);
+  transaction.create(sessionRef, { tableId: tableSession.data.tableId, tableLabel: tableSession.data.tableLabel, status: 'open', orderCount: orderTotalPesewas ? 1 : 0, totalOrderPesewas: orderTotalPesewas, createdAt: now, updatedAt: now, ...(uid ? { createdBy: uid } : {}) });
+  transaction.set(tableSession.activeRef, { tableSessionId: tableSession.id, status: 'open', updatedAt: now });
+}
+
 exports.joinDiningSession = onCall({ region: REGION, maxInstances: 30 }, async request => {
   const resolved = await resolveGuestTable(request.data?.tableToken);
   const guestName = cleanText(request.data?.guestName, 'Your name', 80);
@@ -295,11 +316,14 @@ exports.joinDiningSession = onCall({ region: REGION, maxInstances: 30 }, async r
   const sessionId = newId();
   const sessionToken = crypto.randomBytes(32).toString('base64url');
   const tokenHash = crypto.createHash('sha256').update(sessionToken).digest('hex');
-  const sessionRef = branchRef(resolved.token.tenantId, resolved.token.branchId).collection('diningSessions').doc(sessionId);
-  const batch = db.batch();
-  batch.create(sessionRef, { tableId: resolved.table.id, tableLabel: resolved.table.label, guestName, phone, email, status: 'open', orderCount: 0, createdAt: admin.firestore.FieldValue.serverTimestamp(), updatedAt: admin.firestore.FieldValue.serverTimestamp() });
-  batch.create(db.doc(`publicDiningSessionTokens/${tokenHash}`), { tenantId: resolved.token.tenantId, branchId: resolved.token.branchId, tableId: resolved.table.id, sessionId, active: true, createdAt: admin.firestore.FieldValue.serverTimestamp() });
-  await batch.commit();
+  const branch = branchRef(resolved.token.tenantId, resolved.token.branchId);
+  const sessionRef = branch.collection('diningSessions').doc(sessionId);
+  await db.runTransaction(async transaction => {
+    const tableSession = await reserveActiveTableSession(transaction, branch, resolved.table);
+    writeNewTableSession(transaction, branch, tableSession);
+    transaction.create(sessionRef, { tableId: resolved.table.id, tableLabel: resolved.table.label, tableSessionId: tableSession.id, guestName, phone, email, status: 'open', orderCount: 0, createdAt: admin.firestore.FieldValue.serverTimestamp(), updatedAt: admin.firestore.FieldValue.serverTimestamp() });
+    transaction.create(db.doc(`publicDiningSessionTokens/${tokenHash}`), { tenantId: resolved.token.tenantId, branchId: resolved.token.branchId, tableId: resolved.table.id, tableSessionId: tableSession.id, sessionId, active: true, createdAt: admin.firestore.FieldValue.serverTimestamp() });
+  });
   return { sessionId, sessionToken, guestName, phone, email, tableLabel: resolved.table.label, orderCount: 0, orders: [] };
 });
 
@@ -498,13 +522,17 @@ exports.submitGuestOrder = onCall({ region: REGION, maxInstances: 40 }, async re
   const branch = branchRef(resolved.token.tenantId, resolved.token.branchId);
   await db.runTransaction(async transaction => {
     let isAddOn = false;
+    let guestSessionSnap = null;
     if (guestSession) {
-      const sessionSnap = await transaction.get(guestSession.sessionRef);
-      if (!sessionSnap.exists || sessionSnap.get('status') !== 'open') throw new HttpsError('failed-precondition', 'This guest session is closed. Start a new guest session.');
-      isAddOn = Number(sessionSnap.get('orderCount') || 0) > 0;
-      transaction.update(guestSession.sessionRef, { orderCount: admin.firestore.FieldValue.increment(1), ...(sessionSnap.get('email') ? {} : email ? { email } : {}), updatedAt: admin.firestore.FieldValue.serverTimestamp() });
+      guestSessionSnap = await transaction.get(guestSession.sessionRef);
+      if (!guestSessionSnap.exists || guestSessionSnap.get('status') !== 'open') throw new HttpsError('failed-precondition', 'This guest session is closed. Start a new guest session.');
+      isAddOn = Number(guestSessionSnap.get('orderCount') || 0) > 0;
     }
-    transaction.create(orderRef, { ...order, source: isAddOn ? 'SESSION_ADD_ON' : 'TABLE_QR_NFC' });
+    const tableSession = await reserveActiveTableSession(transaction, branch, resolved.table);
+    writeNewTableSession(transaction, branch, tableSession, '', totalPesewas);
+    if (!tableSession.isNew) transaction.update(tableSession.ref || branch.collection('tableSessions').doc(tableSession.id), { orderCount: admin.firestore.FieldValue.increment(1), totalOrderPesewas: admin.firestore.FieldValue.increment(totalPesewas), updatedAt: admin.firestore.FieldValue.serverTimestamp() });
+    if (guestSessionSnap) transaction.update(guestSession.sessionRef, { orderCount: admin.firestore.FieldValue.increment(1), tableSessionId: tableSession.id, ...(guestSessionSnap.get('email') ? {} : email ? { email } : {}), updatedAt: admin.firestore.FieldValue.serverTimestamp() });
+    transaction.create(orderRef, { ...order, tableSessionId: tableSession.id, source: isAddOn ? 'SESSION_ADD_ON' : 'TABLE_QR_NFC' });
     if (paymentMethod === 'CASH') {
       const grouped = new Map();
       for (const item of lineItems) grouped.set(item.stationId, [...(grouped.get(item.stationId) || []), item]);
@@ -554,7 +582,12 @@ exports.createBillShares = onCall({ region: REGION, maxInstances: 20 }, async re
   });
   await db.runTransaction(async transaction => {
     const fresh = await transaction.get(orderRef);
-    if (!fresh.exists || fresh.get('tableId') !== resolved.table.id || fresh.get('paymentStatus') !== 'due' || fresh.get('status') !== 'placed') throw new HttpsError('failed-precondition', 'Bill sharing is available for an unpaid dine-in order only.');
+    if (!fresh.exists || fresh.get('tableId') !== resolved.table.id || fresh.get('paymentStatus') !== 'due' || fresh.get('status') === 'cancelled') throw new HttpsError('failed-precondition', 'Bill sharing is available for an unpaid dine-in order only.');
+    if (fresh.get('tableSessionId')) {
+      const tableSessionRef = branchRef(resolved.token.tenantId, resolved.token.branchId).collection('tableSessions').doc(safeId(fresh.get('tableSessionId'), 'Table session ID'));
+      const tableSessionSnap = await transaction.get(tableSessionRef);
+      if (tableSessionSnap.exists && tableSessionSnap.get('status') === 'billing') throw new HttpsError('failed-precondition', 'A shared table bill is already in progress.');
+    }
     if (fresh.get('paymentReference') || fresh.get('splitPaidPesewas') || fresh.get('billSplitMode')) throw new HttpsError('failed-precondition', 'This order already has a payment or bill split in progress.');
     transaction.update(orderRef, { paymentMethod: 'SPLIT', paymentStatus: 'split_pending', billSplitMode: mode, billShareCount: shares.length, splitPaidPesewas: 0, updatedAt: admin.firestore.FieldValue.serverTimestamp() });
     for (const share of shares) {
@@ -565,12 +598,148 @@ exports.createBillShares = onCall({ region: REGION, maxInstances: 20 }, async re
   return { orderId, orderNumber: orderSnap.get('orderNumber'), shares: shares.map(share => ({ guestName: share.guestName, phone: share.phone, amountPesewas: share.amountPesewas, token: share.token })) };
 });
 
+exports.getTableSessionBill = onCall({ region: REGION, maxInstances: 30 }, async request => {
+  const resolved = await resolveGuestTable(request.data?.tableToken);
+  const branch = branchRef(resolved.token.tenantId, resolved.token.branchId);
+  const activeSnap = await branch.collection('activeTableSessions').doc(resolved.table.id).get();
+  if (!activeSnap.exists || !['open','billing'].includes(activeSnap.get('status'))) return { hasOpenSession: false, tableLabel: resolved.table.label, items: [], orders: [], totalPesewas: 0 };
+  const tableSessionId = safeId(activeSnap.get('tableSessionId'), 'Table session ID');
+  const sessionRef = branch.collection('tableSessions').doc(tableSessionId);
+  const sessionSnap = await sessionRef.get();
+  if (!sessionSnap.exists || !['open','billing'].includes(sessionSnap.get('status'))) return { hasOpenSession: false, tableLabel: resolved.table.label, items: [], orders: [], totalPesewas: 0 };
+  if (sessionSnap.get('status') === 'billing') return { hasOpenSession: true, tableSessionId, status: 'billing', tableLabel: sessionSnap.get('tableLabel') || resolved.table.label, orders: [], items: [], totalPesewas: Number(sessionSnap.get('billTotalPesewas') || 0), blockedOrders: ['A table bill is already being paid'] };
+  const ordersSnap = await branch.collection('orders').where('tableSessionId', '==', tableSessionId).limit(100).get();
+  const orders = ordersSnap.docs.filter(doc => doc.get('paymentStatus') === 'due' && doc.get('status') !== 'cancelled').map(doc => ({ id: doc.id, orderNumber: doc.get('orderNumber'), guestName: doc.get('guestName') || 'Guest', totalPesewas: Number(doc.get('totalPesewas') || 0), items: doc.get('items') || [] }));
+  const blockedOrders = ordersSnap.docs.filter(doc => ['pending', 'split_pending', 'partially_paid'].includes(doc.get('paymentStatus'))).map(doc => doc.get('orderNumber') || doc.id);
+  if (ordersSnap.size === 100) blockedOrders.push('Order limit reached; ask staff to settle this table bill');
+  const items = orders.flatMap(order => order.items.map((item,index) => ({ orderId: order.id, orderNumber: order.orderNumber, guestName: order.guestName, itemIndex: index, itemId: item.itemId, name: item.name, quantity: item.quantity, unitPricePesewas: item.unitPricePesewas, lineTotalPesewas: Number(item.lineTotalPesewas || Number(item.quantity || 0) * Number(item.unitPricePesewas || 0)) })));
+  if (items.length > 300) blockedOrders.push('Item limit reached; ask staff to settle this table bill');
+  return { hasOpenSession: true, tableSessionId, status: blockedOrders.length ? 'payment_pending' : sessionSnap.get('status'), tableLabel: sessionSnap.get('tableLabel') || resolved.table.label, orders: orders.map(({ items: _items, ...order }) => order), items, totalPesewas: orders.reduce((sum,order) => sum + order.totalPesewas, 0), blockedOrders };
+});
+
+exports.createTableBillShares = onCall({ region: REGION, maxInstances: 20 }, async request => {
+  const resolved = await resolveGuestTable(request.data?.tableToken);
+  const tableSessionId = safeId(request.data?.tableSessionId, 'Table session ID');
+  const mode = request.data?.mode;
+  const allocations = request.data?.participants;
+  if (!['EQUAL', 'CUSTOM', 'ITEMS'].includes(mode) || !Array.isArray(allocations) || allocations.length < 2 || allocations.length > 10) throw new HttpsError('invalid-argument', 'Split the table bill between 2 and 10 people.');
+  const participants = allocations.map(person => ({
+    guestName: cleanText(person?.guestName, 'Participant name', 80),
+    phone: cleanText(person?.phone, 'Participant phone', 20).replace(/[\s()-]/g, ''),
+    email: cleanText(person?.email, 'Participant email', 180).toLowerCase(),
+    amountPesewas: Number(person?.amountPesewas || 0),
+  }));
+  for (const person of participants) if (!/^[+]?[0-9]{9,15}$/.test(person.phone) || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(person.email)) throw new HttpsError('invalid-argument', 'Each person needs a valid phone number and email for Paystack Mobile Money.');
+  const assignments = Array.isArray(request.data?.itemAssignments) ? request.data.itemAssignments : [];
+  const shares = participants.map(person => ({ ...person, shareId: newId(), token: crypto.randomBytes(32).toString('base64url'), items: [] }));
+  const branch = branchRef(resolved.token.tenantId, resolved.token.branchId);
+  let response;
+  await db.runTransaction(async transaction => {
+    const activeRef = branch.collection('activeTableSessions').doc(resolved.table.id);
+    const activeSnap = await transaction.get(activeRef);
+    if (!activeSnap.exists || activeSnap.get('status') !== 'open' || activeSnap.get('tableSessionId') !== tableSessionId) throw new HttpsError('failed-precondition', 'This table session is no longer active. Refresh the table bill.');
+    const sessionRef = branch.collection('tableSessions').doc(tableSessionId);
+    const sessionSnap = await transaction.get(sessionRef);
+    if (!sessionSnap.exists || sessionSnap.get('status') !== 'open' || sessionSnap.get('tableId') !== resolved.table.id) throw new HttpsError('failed-precondition', 'This table session is already being settled.');
+    const orderQuery = branch.collection('orders').where('tableSessionId', '==', tableSessionId).limit(100);
+    const ordersSnap = await transaction.get(orderQuery);
+    if (ordersSnap.size === 100) throw new HttpsError('resource-exhausted', 'This table session has reached the order limit for one bill. Ask staff to settle the table.');
+    const unsettled = ordersSnap.docs.filter(doc => ['pending','split_pending','partially_paid'].includes(doc.get('paymentStatus')));
+    if (unsettled.length) throw new HttpsError('failed-precondition', 'Finish or cancel orders with a payment already in progress before splitting the table bill.');
+    const dueOrders = ordersSnap.docs.filter(doc => doc.get('paymentStatus') === 'due' && doc.get('status') !== 'cancelled').sort((a,b) => (a.get('createdAt')?.toMillis?.() || 0) - (b.get('createdAt')?.toMillis?.() || 0));
+    if (!dueOrders.length) throw new HttpsError('failed-precondition', 'There are no unpaid counter orders in this table session to split.');
+    const billItems = dueOrders.flatMap(doc => (doc.get('items') || []).map((item,index) => ({ orderId: doc.id, orderNumber: doc.get('orderNumber'), guestName: doc.get('guestName') || 'Guest', itemIndex: index, itemId: item.itemId, name: item.name, quantity: Number(item.quantity || 0), unitPricePesewas: Number(item.unitPricePesewas || 0), lineTotalPesewas: Number(item.lineTotalPesewas || Number(item.quantity || 0) * Number(item.unitPricePesewas || 0)) })));
+    if (billItems.length > 300) throw new HttpsError('resource-exhausted', 'This table session has too many order lines for one bill split. Ask staff to settle it.');
+    const totalPesewas = dueOrders.reduce((sum,doc) => sum + Number(doc.get('totalPesewas') || 0), 0);
+    if (!Number.isSafeInteger(totalPesewas) || totalPesewas < participants.length) throw new HttpsError('failed-precondition', 'The unpaid table bill is too small to split between that many people.');
+    if (mode === 'EQUAL') {
+      const each = Math.floor(totalPesewas / participants.length); let remainder = totalPesewas - each * participants.length;
+      shares.forEach(share => { share.amountPesewas = each + (remainder-- > 0 ? 1 : 0); });
+    } else if (mode === 'ITEMS') {
+      const byKey = new Map(billItems.map(item => [`${item.orderId}:${item.itemIndex}`, item]));
+      const seen = new Set();
+      for (const assignment of assignments) {
+        const key = `${safeId(assignment?.orderId, 'Order ID')}:${Number(assignment?.itemIndex)}`;
+        const participantIndex = Number(assignment?.participantIndex);
+        const item = byKey.get(key);
+        if (!item || !Number.isInteger(participantIndex) || participantIndex < 0 || participantIndex >= shares.length || seen.has(key)) throw new HttpsError('invalid-argument', 'Assign each bill line to exactly one participant.');
+        seen.add(key); shares[participantIndex].amountPesewas += item.lineTotalPesewas; shares[participantIndex].items.push(item);
+      }
+      if (seen.size !== billItems.length) throw new HttpsError('invalid-argument', 'Assign every unpaid item to a participant before creating links.');
+    }
+    if (shares.some(share => !Number.isSafeInteger(share.amountPesewas) || share.amountPesewas < 1) || shares.reduce((sum,share) => sum + share.amountPesewas, 0) !== totalPesewas) throw new HttpsError('invalid-argument', mode === 'CUSTOM' ? 'Custom shares must add up exactly to the unpaid table bill.' : 'Each person must receive a share of the bill.');
+    const now = admin.firestore.FieldValue.serverTimestamp();
+    transaction.update(sessionRef, { status: 'billing', billMode: mode, billTotalPesewas: totalPesewas, billPaidPesewas: 0, billShareCount: shares.length, billOrderIds: dueOrders.map(doc => doc.id), updatedAt: now });
+    transaction.update(activeRef, { status: 'billing', updatedAt: now });
+    dueOrders.forEach(doc => transaction.update(doc.ref, { paymentMethod: 'SPLIT', paymentStatus: 'split_pending', billSplitMode: mode, billShareCount: shares.length, splitPaidPesewas: 0, tableBillSessionId, updatedAt: now }));
+    for (const share of shares) {
+      const tokenHash = crypto.createHash('sha256').update(share.token).digest('hex');
+      const shareRef = sessionRef.collection('billShares').doc(share.shareId);
+      transaction.create(shareRef, { guestName: share.guestName, phone: share.phone, email: share.email, amountPesewas: share.amountPesewas, items: share.items, paymentStatus: 'pending', status: 'pending', smsOptIn: false, createdAt: now, updatedAt: now });
+      transaction.create(db.doc(`publicBillTokens/${tokenHash}`), { tenantId: resolved.token.tenantId, branchId: resolved.token.branchId, tableSessionId, shareId: share.shareId, active: true, createdAt: now });
+    }
+    response = { tableSessionId, tableLabel: sessionSnap.get('tableLabel') || resolved.table.label, totalPesewas, items: billItems, shares: shares.map(({ guestName, phone, amountPesewas, token, shareId }) => ({ guestName, phone, amountPesewas, token, shareId })) };
+  });
+  return response;
+});
+
+exports.recordCashPayment = onCall({ region: REGION, maxInstances: 20 }, async request => {
+  const uid = requireUser(request);
+  const { tenantId, branchId, orderId } = request.data || {};
+  const membership = await requireMembership(uid, tenantId, branchId, [ROLE.OWNER, ROLE.MANAGER, ROLE.CASHIER]);
+  const ref = branchRef(tenantId, branchId).collection('orders').doc(safeId(orderId, 'Order ID'));
+  await db.runTransaction(async transaction => {
+    const snap = await transaction.get(ref);
+    if (!snap.exists) throw new HttpsError('not-found', 'Order not found.');
+    if (snap.get('paymentMethod') !== 'CASH' || snap.get('paymentStatus') !== 'due' || snap.get('status') === 'cancelled') throw new HttpsError('failed-precondition', 'Only an unpaid counter order can be recorded as paid.');
+    if (snap.get('tableSessionId')) {
+      const tableSessionRef = branchRef(tenantId, branchId).collection('tableSessions').doc(safeId(snap.get('tableSessionId'), 'Table session ID'));
+      const tableSessionSnap = await transaction.get(tableSessionRef);
+      if (tableSessionSnap.exists && tableSessionSnap.get('status') === 'billing') throw new HttpsError('failed-precondition', 'A shared table bill is in progress. Do not record this order separately.');
+    }
+    transaction.update(ref, { paymentStatus: 'succeeded', paidAt: admin.firestore.FieldValue.serverTimestamp(), cashReceivedBy: uid, cashReceivedByName: membership.data.displayName || request.auth.token.name || '', updatedAt: admin.firestore.FieldValue.serverTimestamp() });
+  });
+  return { ok: true };
+});
+
+exports.closeTableSession = onCall({ region: REGION, maxInstances: 20 }, async request => {
+  const uid = requireUser(request);
+  const { tenantId, branchId } = request.data || {};
+  await requireMembership(uid, tenantId, branchId, [ROLE.OWNER, ROLE.MANAGER, ROLE.CASHIER, ROLE.WAITER]);
+  const tableId = safeId(request.data?.tableId, 'Table ID');
+  const branch = branchRef(tenantId, branchId);
+  const activeRef = branch.collection('activeTableSessions').doc(tableId);
+  await db.runTransaction(async transaction => {
+    const activeSnap = await transaction.get(activeRef);
+    if (!activeSnap.exists || activeSnap.get('status') !== 'open') throw new HttpsError('not-found', 'This table has no open service session.');
+    const tableSessionId = safeId(activeSnap.get('tableSessionId'), 'Table session ID');
+    const sessionRef = branch.collection('tableSessions').doc(tableSessionId);
+    const sessionSnap = await transaction.get(sessionRef);
+    if (!sessionSnap.exists || sessionSnap.get('status') !== 'open') throw new HttpsError('failed-precondition', 'This table session is being settled or has already closed.');
+    const ordersSnap = await transaction.get(branch.collection('orders').where('tableSessionId', '==', tableSessionId).limit(100));
+    if (ordersSnap.size === 100) throw new HttpsError('resource-exhausted', 'This table session has reached the order limit; ask a manager to review it.');
+    const unpaid = ordersSnap.docs.filter(doc => !['succeeded','paid','cancelled','refunded'].includes(doc.get('paymentStatus')));
+    if (unpaid.length) throw new HttpsError('failed-precondition', `Record payment or resolve ${unpaid.length} unsettled table order(s) before closing this session.`);
+    const now = admin.firestore.FieldValue.serverTimestamp();
+    transaction.update(sessionRef, { status: 'closed', closedAt: now, closedBy: uid, updatedAt: now });
+    transaction.update(activeRef, { status: 'closed', updatedAt: now });
+  });
+  return { ok: true };
+});
+
 async function resolveBillToken(rawToken) {
   if (typeof rawToken !== 'string' || rawToken.length < 32 || rawToken.length > 100) throw new HttpsError('invalid-argument', 'This bill link is invalid.');
   const hash = crypto.createHash('sha256').update(rawToken).digest('hex');
   const access = await db.doc(`publicBillTokens/${hash}`).get();
   if (!access.exists || access.get('active') !== true) throw new HttpsError('not-found', 'This bill share is unavailable.');
   const data = access.data();
+  if (data.tableSessionId) {
+    const sessionRef = branchRef(data.tenantId, data.branchId).collection('tableSessions').doc(safeId(data.tableSessionId, 'Table session ID'));
+    const shareRef = sessionRef.collection('billShares').doc(safeId(data.shareId, 'Bill share ID'));
+    const [sessionSnap, shareSnap] = await Promise.all([sessionRef.get(), shareRef.get()]);
+    if (!sessionSnap.exists || !shareSnap.exists) throw new HttpsError('not-found', 'This table bill share was not found.');
+    return { data, orderRef: sessionRef, shareRef, order: { ...sessionSnap.data(), orderNumber: `${sessionSnap.get('tableLabel') || 'Table'} table bill`, totalPesewas: sessionSnap.get('billTotalPesewas'), currency: 'GHS' }, share: shareSnap.data(), isTableSession: true };
+  }
   const orderRef = branchRef(data.tenantId, data.branchId).collection('orders').doc(safeId(data.orderId, 'Order ID'));
   const shareRef = orderRef.collection('billShares').doc(safeId(data.shareId, 'Bill share ID'));
   const [orderSnap, shareSnap] = await Promise.all([orderRef.get(), shareRef.get()]);
@@ -581,7 +750,7 @@ async function resolveBillToken(rawToken) {
 exports.getBillShare = onCall({ region: REGION, maxInstances: 30 }, async request => {
   const resolved = await resolveBillToken(request.data?.billToken);
   const branch = await branchRef(resolved.data.tenantId, resolved.data.branchId).get();
-  return { restaurantName: branch.get('name') || 'Restaurant', branchName: branch.get('name') || 'Branch', orderNumber: resolved.order.orderNumber, guestName: resolved.share.guestName, amountPesewas: resolved.share.amountPesewas, paymentStatus: resolved.share.paymentStatus, status: resolved.share.status, currency: resolved.order.currency || 'GHS' };
+  return { restaurantName: branch.get('name') || 'Restaurant', branchName: branch.get('name') || 'Branch', orderNumber: resolved.order.orderNumber, guestName: resolved.share.guestName, amountPesewas: resolved.share.amountPesewas, items: resolved.share.items || [], paymentStatus: resolved.share.paymentStatus, status: resolved.share.status, currency: resolved.order.currency || 'GHS' };
 });
 
 exports.submitGuestServiceRequest = onCall({ region: REGION, maxInstances: 30 }, async request => {
@@ -676,10 +845,11 @@ exports.initializeBillShareMomo = onCall({ region: REGION, maxInstances: 20, sec
   const resolved = await resolveBillToken(request.data?.billToken);
   if (resolved.share.paymentStatus !== 'pending' || resolved.order.paymentStatus === 'succeeded') throw new HttpsError('failed-precondition', 'This share has already been paid or is no longer payable.');
   if (!['mtn', 'atl', 'vod'].includes(request.data?.provider || 'mtn')) throw new HttpsError('invalid-argument', 'Choose a supported Ghana Mobile Money network.');
-  const reference = `kt_${resolved.data.orderId}_${crypto.randomBytes(6).toString('hex')}`;
+  const reference = `kt_${resolved.data.orderId || resolved.data.tableSessionId}_${crypto.randomBytes(6).toString('hex')}`;
+  const paymentMetadata = { ...(resolved.isTableSession ? { tableSessionId: resolved.data.tableSessionId, source: 'kora_table_session_bill' } : { orderId: resolved.data.orderId, source: 'kora_bill_split' }), billShareId: resolved.data.shareId, tenantId: resolved.data.tenantId, branchId: resolved.data.branchId };
   const response = await fetch('https://api.paystack.co/charge', {
     method: 'POST', headers: { Authorization: `Bearer ${PAYSTACK_SECRET_KEY.value()}`, 'Content-Type': 'application/json' },
-    body: JSON.stringify({ email: resolved.share.email, amount: resolved.share.amountPesewas, currency: 'GHS', reference, mobile_money: { phone: resolved.share.phone, provider: request.data?.provider || 'mtn' }, metadata: { orderId: resolved.data.orderId, billShareId: resolved.data.shareId, tenantId: resolved.data.tenantId, branchId: resolved.data.branchId, source: 'kora_bill_split' } }),
+    body: JSON.stringify({ email: resolved.share.email, amount: resolved.share.amountPesewas, currency: 'GHS', reference, mobile_money: { phone: resolved.share.phone, provider: request.data?.provider || 'mtn' }, metadata: paymentMetadata }),
   });
   const result = await response.json();
   if (!response.ok || !result.status) throw new HttpsError('unavailable', result.message || 'Paystack could not start the Mobile Money prompt.');
@@ -714,10 +884,46 @@ exports.paystackWebhook = onRequest({ region: REGION, maxInstances: 10, secrets:
   if (!validSignature) return res.status(401).send('Invalid signature');
   const event = req.body;
   const meta = event?.data?.metadata || {};
-  if (event?.event !== 'charge.success' || !event?.data?.reference?.startsWith('kt_') || !meta.orderId) return res.status(200).send('Ignored');
-  const orderId = meta.orderId;
+  if (event?.event !== 'charge.success' || !event?.data?.reference?.startsWith('kt_') || (!meta.orderId && !(meta.tableSessionId && meta.billShareId))) return res.status(200).send('Ignored');
+  const orderId = meta.orderId || '';
   try {
     const ref = branchRef(safeId(meta.tenantId, 'Tenant ID'), safeId(meta.branchId, 'Branch ID'));
+    if (meta.tableSessionId && meta.billShareId) {
+      const tableSessionId = safeId(meta.tableSessionId, 'Table session ID');
+      const sessionRef = ref.collection('tableSessions').doc(tableSessionId);
+      await db.runTransaction(async transaction => {
+        const sessionSnap = await transaction.get(sessionRef);
+        if (!sessionSnap.exists || sessionSnap.get('status') !== 'billing') return;
+        const shareRef = sessionRef.collection('billShares').doc(safeId(meta.billShareId, 'Bill share ID'));
+        const shareSnap = await transaction.get(shareRef);
+        if (!shareSnap.exists || shareSnap.get('paymentReference') !== event.data.reference || shareSnap.get('paymentStatus') === 'succeeded') return;
+        if (Number(event.data.amount) !== shareSnap.get('amountPesewas') || event.data.currency !== 'GHS') throw new Error('Table bill share amount/currency mismatch');
+        const paidTotal = Number(sessionSnap.get('billPaidPesewas') || 0) + Number(shareSnap.get('amountPesewas'));
+        const billPaid = paidTotal >= Number(sessionSnap.get('billTotalPesewas') || 0);
+        const orderIds = (sessionSnap.get('billOrderIds') || []).map(id => safeId(id, 'Order ID'));
+        const orderRefs = orderIds.map(id => ref.collection('orders').doc(id));
+        const orderSnaps = orderRefs.length ? await transaction.getAll(...orderRefs) : [];
+        const activeRef = ref.collection('activeTableSessions').doc(safeId(sessionSnap.get('tableId'), 'Table ID'));
+        if (billPaid) await transaction.get(activeRef);
+        const now = admin.firestore.FieldValue.serverTimestamp();
+        transaction.update(shareRef, { paymentStatus: 'succeeded', status: 'paid', paidAt: now, paystackTransactionId: String(event.data.id), updatedAt: now });
+        transaction.update(sessionRef, { billPaidPesewas: paidTotal, status: billPaid ? 'closed' : 'billing', ...(billPaid ? { paidAt: now, closedAt: now } : {}), updatedAt: now });
+        let outstandingPaid = paidTotal;
+        orderRefs.forEach((orderRef,index) => {
+          const orderSnap=orderSnaps[index];if(!orderSnap?.exists)return;
+          const orderTotal=Number(orderSnap.get('totalPesewas')||0);
+          const orderPaid=Math.min(orderTotal,Math.max(0,outstandingPaid));outstandingPaid-=orderPaid;
+          const orderSettled=orderPaid>=orderTotal;
+          transaction.update(orderRef,{paymentMethod:'SPLIT',paymentStatus:orderSettled?'succeeded':orderPaid>0?'partially_paid':'due',splitPaidPesewas:orderPaid,...(orderSettled?{paidAt:now}:{}),updatedAt:now});
+        });
+        if (billPaid) {
+          transaction.update(activeRef, { status: 'closed', updatedAt: now });
+          transaction.create(ref.collection('serviceRequests').doc(`${tableSessionId}_bill_paid`), { requestType: 'BILL_PAID', note: `All shares for the bill at table ${sessionSnap.get('tableLabel') || ''} are paid.`, tableId: sessionSnap.get('tableId') || '', tableLabel: sessionSnap.get('tableLabel') || '', tableSessionId, status: 'new', source: 'TABLE_BILL_SPLIT', createdAt: now, updatedAt: now });
+        }
+        if (shareSnap.get('smsOptIn')) transaction.create(ref.collection('smsOutbox').doc(`${tableSessionId}_${shareRef.id}_paid`), { phone: shareSnap.get('phone'), message: `Hi ${shareSnap.get('guestName')}, your share of GH₵ ${(shareSnap.get('amountPesewas') / 100).toFixed(2)} for the table bill at ${sessionSnap.get('tableLabel') || 'the restaurant'} is paid.`, status: 'queued', purpose: 'BILL_SHARE_PAID', createdAt: now });
+      });
+      return res.status(200).send('OK');
+    }
     const orderRef = ref.collection('orders').doc(safeId(orderId, 'Order ID'));
     await db.runTransaction(async transaction => {
       const snap = await transaction.get(orderRef);
