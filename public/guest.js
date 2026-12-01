@@ -44,6 +44,8 @@ async function loadMenu() {
   if (isPickup) {
     if (!pickupSlug) throw new Error('This pickup link is incomplete.');
     state.menu = await command('getPickupMenu', { slug: pickupSlug });
+    if (state.menu.pickup?.asapEnabled === false) state.pickupMode = 'SCHEDULED';
+    if (state.menu.pickup?.scheduledEnabled === false) state.pickupMode = 'ASAP';
     state.pickupSlotId ||= state.menu.pickup?.slots?.[0]?.id || '';
     if (!state.menu.pickup?.slots?.length) throw new Error('There are no pickup times currently available. Please contact the restaurant.');
   } else {
