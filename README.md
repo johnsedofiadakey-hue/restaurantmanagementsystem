@@ -4,7 +4,7 @@ Kora Table is being built as a real Firebase-backed restaurant operations produc
 
 ## Implemented in this workspace
 
-- Firebase Authentication for restaurant owners and staff sign-in, email verification, and first-restaurant setup.
+- Firebase Authentication for restaurant owners and staff sign-in, email verification, and first-restaurant setup. Owners can create branch-scoped invitations under Team for a manager, kitchen worker, waiter, cashier, or menu editor. Share the link privately with the invited address; the recipient must verify that address before accepting.
 - Tenant and branch-scoped Firestore reads. Browser writes are blocked by Firestore Security Rules; privileged changes go through authenticated Cloud Functions.
 - Live branch dashboard, floor table list, guest request queue, kitchen ticket board, menu availability and publication controls.
 - Table creation with unique opaque guest tokens. QR opens the guest menu; the same secure URL can be written to an NFC tag.
@@ -22,7 +22,7 @@ Kora Table is being built as a real Firebase-backed restaurant operations produc
 
 ## Not implemented yet
 
-Cashier-recorded individual cash shares, guest controls for closing personal sessions, staff invitation and role management UI, background push alerts, refunds/cancellations, and optional GRA e-VAT integration still need implementation. Table-session sharing currently combines unpaid counter orders from one physical table; each participant pays by Paystack MoMo, while the cashier can record a full counter order as cash received. Joined tables are still a floor-plan group and do not yet share one table session or bill. SMS covers opted-in order and bill-share receipts; pickup-ready notifications are not implemented. Capacity and pickup settings need venue-specific configuration before a live pilot.
+Cashier-recorded individual cash shares, guest controls for closing personal sessions, existing staff role updates and revocation, background push alerts, refunds/cancellations, and optional GRA e-VAT integration still need implementation. Table-session sharing currently combines unpaid counter orders from a table or joined table group; each participant pays by Paystack MoMo, while the cashier can record a full counter order as cash received. SMS covers opted-in order and bill-share receipts; pickup-ready notifications are not implemented. Capacity and pickup settings need venue-specific configuration before a live pilot.
 
 ## Connect a real Firebase project
 
@@ -48,7 +48,7 @@ Cashier-recorded individual cash shares, guest controls for closing personal ses
    ```
 
 8. Add the deployed `paystackWebhook` HTTPS URL to the Paystack dashboard. Configure the current webhook signing secret and use test credentials until end-to-end payment verification is complete. `MNOTIFY_SENDER_ID` is requested as a deployment parameter and must be an approved sender ID (maximum 11 characters).
-9. Create an owner account in the app. Verify its email, sign in, create the actual restaurant workspace, add tables and real menu items, publish each item, then publish the guest menu.
+9. Create and verify an owner account, sign in, and create the restaurant workspace. Follow the Overview checklist to add menu items and any dine-in tables, publish the guest menu, and open the pickup link in Settings. Copy the pickup link only after a published, available item exists.
 10. Run a staff/guest walkthrough with Paystack test mode and a test mNotify message before switching any provider to live mode.
 
 Cloud Functions, scheduled escalation, Paystack, and mNotify need a correctly configured Firebase/Google Cloud billing project. No Firebase credentials, Paystack keys, mNotify key, or provider deployment are present in this workspace.
