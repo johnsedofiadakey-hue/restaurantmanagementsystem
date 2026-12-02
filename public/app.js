@@ -42,7 +42,7 @@ const state = {
   phase: 'loading', page: 'overview', authMode: 'signin', authEmail: '', authNotice: '', user: null, memberships: [], activeMembership: null,
   tenantId: null, branchId: null, branch: null, tables: [], orders: [], kitchenTickets: [],
   serviceRequests: [], menuItems: [], requestsLoaded: false, firebaseError: '', uiError: '', busy: false, soundEnabled: true,
-  showNotifications: false, tableQr: null, floorEdit: false, selectedFloorTables: [], selectedTableId: '', unsubAuth: null, unsubMemberships: null, unsubBranch: null,
+  showNotifications: false, menuEditor: false, menuDraft: {}, tableQr: null, floorEdit: false, selectedFloorTables: [], selectedTableId: '', unsubAuth: null, unsubMemberships: null, unsubBranch: null,
 };
 const navGroups = [
   { label: 'SERVICE', items: [['overview', 'Overview', 'grid'], ['floor', 'Floor & tables', 'floor'], ['orders', 'Orders', 'receipt'], ['kitchen', 'Kitchen display', 'chef'], ['pickup', 'Pickup orders', 'bag']] },
@@ -114,12 +114,30 @@ function renderRequests() {
   const requests = state.serviceRequests.filter(row => ['new', 'acknowledged', 'in_progress', 'escalated'].includes(row.status));
   return `<section class="panel"><div class="panel-head"><div><h2>Guest requests & order alerts</h2><p>Live table requests, new orders, and escalations for this branch.</p></div><span class="live-label"><i></i>Firestore live</span></div>${requests.length ? `<div class="request-list">${requests.map(row => `<article class="request-card ${['new','escalated'].includes(row.status) ? 'request-unseen' : ''}"><div class="request-avatar">${esc((row.guestName || 'G').slice(0,1))}</div><div class="request-body"><div class="request-title"><strong>${esc(row.guestName || (row.requestType==='NEW_ORDER'?'New order':'Guest'))}</strong><span>${row.pickupNumber?`Pickup ${esc(row.pickupNumber)}`:`Table ${esc(row.tableLabel || '—')}`}</span></div><div class="request-text">${esc(row.note || row.requestType || 'Service request')}</div><div class="request-meta">${icon('clock', 12)} ${dateAge(row.createdAt)} · ${esc(row.requestType || 'Request')}</div></div><div class="request-action">${['new','escalated'].includes(row.status) ? `<button class="ack-button" data-ack="${esc(row.id)}">${icon('check', 14)} ${row.status==='escalated'?'Take over':'Seen'}</button>` : statusPill(row.status, row.status === 'acknowledged' ? 'Seen' : 'In progress')}</div></article>`).join('')}</div>` : liveEmpty('No open guest requests', 'New calls, paid orders, and requests will appear here when guests send them.')}</section>`;
 }
+function renderLaunchChecklist() {
+  if (!['OWNER', 'MANAGER'].includes(state.activeMembership?.role) || !state.branch || state.orders.length) return '';
+  const publishedItems = state.menuItems.some(item => item.available && item.published);
+  const steps = [
+    ['menu', 'Add and publish a menu item', publishedItems],
+    ['floor', 'Add a table for dine-in', state.tables.length > 0],
+    ['settings', 'Publish the guest menu', state.branch.publicMenuPublished === true],
+    ['settings', 'Open the pickup link and place an order', false],
+  ];
+  return `<section class="panel launch-checklist" aria-labelledby="launch-heading">
+    <h2 id="launch-heading">Get ready to take orders</h2>
+    <p>Pickup only? You can skip the table step.</p>
+    <ol>${steps.map(([page, title, done]) => `<li>
+      <button class="secondary-button" data-nav="${page}">${done ? '✓ ' : ''}${title}</button>
+    </li>`).join('')}</ol>
+  </section>`;
+}
+
 function renderOverview() {
   const sales = state.orders.reduce((sum, row) => sum + (row.paymentStatus === 'partially_paid' ? Number(row.splitPaidPesewas || 0) : ['succeeded','paid'].includes(row.paymentStatus) ? Number(row.totalPesewas || 0) : 0), 0);
   const openTables = state.tables.filter(row => !['available', 'closed'].includes(row.status)).length;
   const todayOrders = state.orders.length;
   const ready = state.kitchenTickets.filter(row => row.status === 'ready').length;
-  return `${pageHeader('Branch overview', 'Live operations from this restaurant branch.', `<button class="secondary-button" data-nav="floor">${icon('floor',15)} Open floor</button>`)}<div class="metric-grid"><article class="metric-card"><div class="metric-top"><span>Paid sales · loaded orders</span><span class="metric-icon icon-lime">${icon('wallet',17)}</span></div><div class="metric-value">${money(sales)}</div><div class="metric-foot"><span class="subtle">Up to 100 most recent orders</span></div></article><article class="metric-card"><div class="metric-top"><span>Orders · loaded feed</span><span class="metric-icon icon-peach">${icon('receipt',17)}</span></div><div class="metric-value">${todayOrders}</div><div class="metric-foot"><span class="subtle">Up to 100 most recent orders</span></div></article><article class="metric-card"><div class="metric-top"><span>Tables in service</span><span class="metric-icon icon-blue">${icon('floor',17)}</span></div><div class="metric-value">${openTables} / ${state.tables.length}</div><div class="metric-foot"><span class="subtle">From live floor state</span></div></article><article class="metric-card"><div class="metric-top"><span>Kitchen ready</span><span class="metric-icon icon-purple">${icon('chef',17)}</span></div><div class="metric-value">${ready}</div><div class="metric-foot"><span class="subtle">Awaiting service/collection</span></div></article></div><div class="dashboard-grid"><div class="main-column">${renderFloorPreview()}${renderOrdersTable(state.orders.slice(0,8))}</div><div class="side-column">${renderRequests()}<section class="panel live-panel"><div class="panel-head"><div><h2>Connection health</h2><p>Data comes from your Firebase branch.</p></div><span class="live-label"><i></i>Connected</span></div><div class="health-row"><span>Firestore listeners</span><b>Active</b></div><div class="health-row"><span>Kitchen tickets</span><b>${state.kitchenTickets.length} loaded</b></div><div class="health-row"><span>Last update</span><b>Live</b></div></section></div></div>`;
+  return `${pageHeader('Branch overview', 'Live operations from this restaurant branch.', `<button class="secondary-button" data-nav="floor">${icon('floor',15)} Open floor</button>`)}${renderLaunchChecklist()}<div class="metric-grid"><article class="metric-card"><div class="metric-top"><span>Paid sales · loaded orders</span><span class="metric-icon icon-lime">${icon('wallet',17)}</span></div><div class="metric-value">${money(sales)}</div><div class="metric-foot"><span class="subtle">Up to 100 most recent orders</span></div></article><article class="metric-card"><div class="metric-top"><span>Orders · loaded feed</span><span class="metric-icon icon-peach">${icon('receipt',17)}</span></div><div class="metric-value">${todayOrders}</div><div class="metric-foot"><span class="subtle">Up to 100 most recent orders</span></div></article><article class="metric-card"><div class="metric-top"><span>Tables in service</span><span class="metric-icon icon-blue">${icon('floor',17)}</span></div><div class="metric-value">${openTables} / ${state.tables.length}</div><div class="metric-foot"><span class="subtle">From live floor state</span></div></article><article class="metric-card"><div class="metric-top"><span>Kitchen ready</span><span class="metric-icon icon-purple">${icon('chef',17)}</span></div><div class="metric-value">${ready}</div><div class="metric-foot"><span class="subtle">Awaiting service/collection</span></div></article></div><div class="dashboard-grid"><div class="main-column">${renderFloorPreview()}${renderOrdersTable(state.orders.slice(0,8))}</div><div class="side-column">${renderRequests()}<section class="panel live-panel"><div class="panel-head"><div><h2>Connection health</h2><p>Data comes from your Firebase branch.</p></div><span class="live-label"><i></i>Connected</span></div><div class="health-row"><span>Firestore listeners</span><b>Active</b></div><div class="health-row"><span>Kitchen tickets</span><b>${state.kitchenTickets.length} loaded</b></div><div class="health-row"><span>Last update</span><b>Live</b></div></section></div></div>`;
 }
 function renderFloorPreview() {
   const tables = state.tables.slice(0, 12);
@@ -157,14 +175,36 @@ function renderPickup() {
   const pickups=state.orders.filter(row=>row.fulfillmentType==='PICKUP');
   return `${pageHeader('Pickup orders','Guest pickup orders and handoff status.',`<span class="live-label"><i></i>Firestore live</span>`)}${pickups.length?`<section class="panel pickup-panel"><div class="table-wrap"><table class="orders-table"><thead><tr><th>ORDER</th><th>PICKUP TIME</th><th>CUSTOMER</th><th>ITEMS</th><th>PAYMENT</th><th>STATUS</th></tr></thead><tbody>${pickups.map(order=>`<tr><td><strong class="order-id">${esc(order.orderNumber||order.id)}</strong><small>${dateTime(order.createdAt)}</small></td><td>${order.pickupMode==='ASAP'?'ASAP':dateTime(order.pickupAt)}<small>${order.pickupMode==='SCHEDULED'?'Scheduled':'Next available'}</small></td><td>${esc(order.guestName||'Guest')}<small>${esc(order.phone||'')}</small></td><td>${(order.items||[]).map(line=>`${Number(line.quantity||1)}× ${esc(line.name)}`).join(', ')}</td><td>${statusPill(order.paymentStatus,order.paymentStatus||'unpaid')}</td><td>${statusPill(order.status,order.status)}</td></tr>`).join('')}</tbody></table></div></section>`:liveEmpty('No pickup orders yet','Share the restaurant pickup link after publishing the menu. Pickup orders will appear here and route to the kitchen.')}`;
 }
+function renderMenuEditor() {
+  if (!state.menuEditor) return '';
+  const draft = state.menuDraft;
+  const station = draft.stationId || 'hot-kitchen';
+  const stations = [['hot-kitchen', 'Hot kitchen'], ['cold-kitchen', 'Cold kitchen'], ['bar', 'Bar'], ['dessert', 'Dessert']];
+  const yes = draft.publish !== 'off';
+  return `<section class="panel menu-editor" aria-labelledby="menu-editor-heading">
+    <h2 id="menu-editor-heading">Add menu item</h2>
+    ${state.uiError ? `<div class="auth-error" role="alert">${esc(state.uiError)}</div>` : ''}
+    <form class="auth-form" data-form="menu-item">
+      <label>Item name<input name="name" maxlength="100" required value="${esc(draft.name || '')}" /></label>
+      <label>Price (GH₵)<input name="price" type="number" min="0.01" step="0.01" inputmode="decimal" required value="${esc(draft.price || '')}" /></label>
+      <label>Category<input name="category" maxlength="60" required value="${esc(draft.category || '')}" placeholder="e.g. Rice & mains" /></label>
+      <label>Kitchen station<select name="stationId">${stations.map(([id, text]) => `<option value="${id}" ${station === id ? 'selected' : ''}>${text}</option>`).join('')}</select></label>
+      <label class="menu-editor-publish"><input name="publish" type="checkbox" ${yes ? 'checked' : ''} /> Show on the guest menu once the restaurant is published</label>
+      <div class="menu-editor-actions">
+        <button class="primary-button" type="submit" ${state.busy ? 'disabled' : ''}>${state.busy ? 'Saving…' : 'Save item'}</button>
+        <button class="secondary-button" type="button" data-action="cancel-menu-item" ${state.busy ? 'disabled' : ''}>Cancel</button>
+      </div>
+    </form>
+  </section>`;
+}
 function renderMenu() {
-  return `${pageHeader('Menu & availability','Live menu items for this branch.',`<button class="primary-button" data-action="create-menu-item">${icon('plus',15)} Add item</button>`)}${state.menuItems.length?`<section class="panel menu-panel"><div class="table-wrap"><table class="orders-table"><thead><tr><th>ITEM</th><th>CATEGORY</th><th>PRICE</th><th>STATION</th><th>GUEST MENU</th><th>AVAILABILITY</th></tr></thead><tbody>${state.menuItems.map(item=>`<tr><td><strong>${esc(item.name)}</strong></td><td>${esc(item.category||'—')}</td><td class="amount">${money(item.pricePesewas)}</td><td>${esc(item.stationId||'—')}</td><td><button class="publish-item ${item.published?'published':''}" data-menu-publish="${esc(item.id)}">${item.published?'Published':'Publish'}</button></td><td><button class="switch ${item.available?'on':''}" data-menu-toggle="${esc(item.id)}"><i></i></button><span class="availability-text">${item.available?'Available':'Sold out'}</span></td></tr>`).join('')}</tbody></table></div></section>`:liveEmpty('No menu items yet','Add the restaurant’s real menu. Prices are stored and validated by the backend before an order is accepted.','<button class="primary-button" data-action="create-menu-item">Add first menu item</button>')}`;
+  return `${pageHeader('Menu & availability','Live menu items for this branch.',`<button class="primary-button" data-action="create-menu-item">${icon('plus',15)} Add item</button>`)}${renderMenuEditor()}${state.menuItems.length?`<section class="panel menu-panel"><div class="table-wrap"><table class="orders-table"><thead><tr><th>ITEM</th><th>CATEGORY</th><th>PRICE</th><th>STATION</th><th>GUEST MENU</th><th>AVAILABILITY</th></tr></thead><tbody>${state.menuItems.map(item=>`<tr><td><strong>${esc(item.name)}</strong></td><td>${esc(item.category||'—')}</td><td class="amount">${money(item.pricePesewas)}</td><td>${esc(item.stationId||'—')}</td><td><button class="publish-item ${item.published?'published':''}" data-menu-publish="${esc(item.id)}">${item.published?'Published':'Publish'}</button></td><td><button class="switch ${item.available?'on':''}" data-menu-toggle="${esc(item.id)}"><i></i></button><span class="availability-text">${item.available?'Available':'Sold out'}</span></td></tr>`).join('')}</tbody></table></div></section>`:liveEmpty('No menu items yet','Add the restaurant’s real menu. Prices are stored and validated by the backend before an order is accepted.','<button class="primary-button" data-action="create-menu-item">Add first menu item</button>')}`;
 }
 function renderTeam() { return `${pageHeader('Team & reports','Memberships and live branch activity.')}${liveEmpty('Staff management is not connected yet','This workspace currently includes the restaurant owner account only. Staff invitations, role assignments, and reporting are not enabled in this build.')}`; }
 function renderSettings() {
   const pickupUrl=state.branch?.publicSlug?`${location.origin}/?pickup=${encodeURIComponent(state.branch.publicSlug)}`:'';
   const pickup=state.branch?.pickupSettings||{};
-  return `${pageHeader('Settings','Branch identity and channel configuration.',`<span class="live-label"><i></i>Live branch</span>`)}<div class="settings-layout"><nav class="settings-nav"><button class="active">Branch profile</button><button>Order channels</button><button>Payments</button><button>Alerts</button><button>Devices</button></nav><section class="panel settings-panel"><div class="settings-title"><h2>${esc(state.branch?.name||'Branch')}</h2><p>${esc(state.branch?.address||'No address added')} · ${esc(state.branch?.currency||'GHS')} · ${esc(state.branch?.timezone||'Africa/Accra')}</p></div><div class="setting-row"><div><strong>Dine-in</strong><small>Table ordering configuration</small></div>${statusPill(state.branch?.serviceChannels?.dineIn?'available':'cancelled',state.branch?.serviceChannels?.dineIn?'Enabled':'Disabled')}</div><form class="setting-row pickup-settings-form" data-form="pickup-settings"><div><strong>Pickup</strong><small>Enable ASAP or scheduled orders and set kitchen capacity by time slot.</small><div class="pickup-settings-fields"><label><input type="checkbox" name="asapEnabled" ${pickup.asapEnabled!==false?'checked':''}/> ASAP orders</label><label><input type="checkbox" name="scheduledEnabled" ${pickup.scheduledEnabled!==false?'checked':''}/> Scheduled orders</label><label>Opens<input type="time" name="openingTime" value="${esc(pickup.openingTime||'09:00')}" required /></label><label>Closes<input type="time" name="closingTime" value="${esc(pickup.closingTime||'22:00')}" required /></label><label>Slot length<select name="slotMinutes">${[10,15,20,30,45,60].map(n=>`<option value="${n}" ${Number(pickup.slotMinutes||15)===n?'selected':''}>${n} minutes</option>`).join('')}</select></label><label>Orders per slot<input type="number" name="capacityPerSlot" min="1" max="200" value="${Number(pickup.capacityPerSlot||10)}" required /></label><label>Lead time<input type="number" name="leadMinutes" min="0" max="240" value="${Number(pickup.leadMinutes??20)}" required /></label><label>Schedule up to<input type="number" name="horizonDays" min="1" max="14" value="${Number(pickup.horizonDays||7)}" required /></label></div></div><button class="primary-button" type="submit">Save pickup settings</button></form>${pickupUrl?`<div class="setting-row"><div><strong>Guest pickup link</strong><small>${state.branch?.publicMenuPublished?'Published menu link':'Publish the menu before sharing this link'}</small><code>${esc(pickupUrl)}</code></div><button class="secondary-button" data-action="copy-pickup-link" data-url="${esc(pickupUrl)}">Copy link</button></div>`:''}<div class="setting-row"><div><strong>Guest QR / NFC menu</strong><small>${state.branch?.publicMenuPublished?'Published and accepting orders':'Unpublished; guests cannot open this menu yet'}</small></div><button class="${state.branch?.publicMenuPublished?'secondary-button':'primary-button'}" data-action="publish-restaurant" data-published="${state.branch?.publicMenuPublished?'false':'true'}">${state.branch?.publicMenuPublished?'Unpublish menu':'Publish guest menu'}</button></div><div class="setting-row"><div><strong>Signed in as</strong><small>${esc(state.user?.email||'')}</small></div><button class="secondary-button" data-action="signout">${icon('logout',14)} Sign out</button></div><div class="auth-alert settings-alert">Paystack and SMS credentials are configured server-side. This page never stores provider secret keys in the browser.</div></section></div>`;
+  return `${pageHeader('Settings','Branch identity and channel configuration.',`<span class="live-label"><i></i>Live branch</span>`)}<div class="settings-layout"><nav class="settings-nav"><button class="active">Branch profile</button><button>Order channels</button><button>Payments</button><button>Alerts</button><button>Devices</button></nav><section class="panel settings-panel"><div class="settings-title"><h2>${esc(state.branch?.name||'Branch')}</h2><p>${esc(state.branch?.address||'No address added')} · ${esc(state.branch?.currency||'GHS')} · ${esc(state.branch?.timezone||'Africa/Accra')}</p></div><div class="setting-row"><div><strong>Dine-in</strong><small>Table ordering configuration</small></div>${statusPill(state.branch?.serviceChannels?.dineIn?'available':'cancelled',state.branch?.serviceChannels?.dineIn?'Enabled':'Disabled')}</div><form class="setting-row pickup-settings-form" data-form="pickup-settings"><div><strong>Pickup</strong><small>Enable ASAP or scheduled orders and set kitchen capacity by time slot.</small><div class="pickup-settings-fields"><label><input type="checkbox" name="asapEnabled" ${pickup.asapEnabled!==false?'checked':''}/> ASAP orders</label><label><input type="checkbox" name="scheduledEnabled" ${pickup.scheduledEnabled!==false?'checked':''}/> Scheduled orders</label><label>Opens<input type="time" name="openingTime" value="${esc(pickup.openingTime||'09:00')}" required /></label><label>Closes<input type="time" name="closingTime" value="${esc(pickup.closingTime||'22:00')}" required /></label><label>Slot length<select name="slotMinutes">${[10,15,20,30,45,60].map(n=>`<option value="${n}" ${Number(pickup.slotMinutes||15)===n?'selected':''}>${n} minutes</option>`).join('')}</select></label><label>Orders per slot<input type="number" name="capacityPerSlot" min="1" max="200" value="${Number(pickup.capacityPerSlot||10)}" required /></label><label>Lead time<input type="number" name="leadMinutes" min="0" max="240" value="${Number(pickup.leadMinutes??20)}" required /></label><label>Schedule up to<input type="number" name="horizonDays" min="1" max="14" value="${Number(pickup.horizonDays||7)}" required /></label></div></div><button class="primary-button" type="submit">Save pickup settings</button></form>${pickupUrl?`<div class="setting-row"><div><strong>Guest pickup link</strong><small>${state.branch?.publicMenuPublished?'Published menu link':'Publish the menu before sharing this link'}</small><code>${esc(pickupUrl)}</code></div>${state.branch?.publicMenuPublished ? `<div class="menu-editor-actions"><a class="secondary-button" href="${esc(pickupUrl)}" target="_blank" rel="noopener">Open pickup menu</a><button class="secondary-button" data-action="copy-pickup-link" data-url="${esc(pickupUrl)}">Copy link</button></div>` : ''}</div>`:''}<div class="setting-row"><div><strong>Guest QR / NFC menu</strong><small>${state.branch?.publicMenuPublished?'Published and accepting orders':'Unpublished; guests cannot open this menu yet'}</small></div><button class="${state.branch?.publicMenuPublished?'secondary-button':'primary-button'}" data-action="publish-restaurant" data-published="${state.branch?.publicMenuPublished?'false':'true'}">${state.branch?.publicMenuPublished?'Unpublish menu':'Publish guest menu'}</button></div><div class="setting-row"><div><strong>Signed in as</strong><small>${esc(state.user?.email||'')}</small></div><button class="secondary-button" data-action="signout">${icon('logout',14)} Sign out</button></div><div class="auth-alert settings-alert">Paystack and SMS credentials are configured server-side. This page never stores provider secret keys in the browser.</div></section></div>`;
 }
 function renderContent() {
   switch(state.page){case'floor':return renderFloor();case'orders':return renderOrders();case'kitchen':return renderKitchen();case'pickup':return renderPickup();case'menu':return renderMenu();case'team':return renderTeam();case'settings':return renderSettings();default:return renderOverview();}
@@ -291,7 +331,16 @@ async function handleAction(action,target){
     if(action==='close-notifications'){state.showNotifications=false;render();return;}
     if(action==='close-table-qr'){state.tableQr=null;render();return;}
     if(action==='copy-table-link'){await navigator.clipboard.writeText(state.tableQr.url);toast('Guest link copied. Write this URL to the NFC tag.');return;}
-    if(action==='copy-pickup-link'){await navigator.clipboard.writeText(target.dataset.url);toast('Pickup link copied.');return;}
+    if (action === 'copy-pickup-link') {
+      if (!state.branch?.publicMenuPublished) return;
+      try {
+        await navigator.clipboard.writeText(target.dataset.url);
+        toast('Pickup link copied.');
+      } catch {
+        toast('Clipboard unavailable. Select and copy the link shown in Settings.', true);
+      }
+      return;
+    }
     if(action==='print-table-qr'){
       const canvas=document.querySelector('#table-qr-canvas');if(!canvas?.dataset.ready)return toast('QR is still generating. Try again shortly.',true);
       const popup=window.open('','_blank','width=460,height=560');if(!popup)return toast('Allow pop-ups to print this QR code.',true);
@@ -334,13 +383,13 @@ async function handleAction(action,target){
       toast(`Table ${label.trim()} created.`);
       return;
     }
-    if(action==='create-menu-item'){
-      const name=prompt('Menu item name');if(!name?.trim())return;
-      const price=Number(prompt('Price in GHS','35'));if(!Number.isFinite(price)||price<0)return toast('Enter a valid price.',true);
-      const category=prompt('Category','Rice & mains')||'Menu';
-      const stationId=prompt('Kitchen station ID','hot-kitchen')||'hot-kitchen';
-      await command('createMenuItem',{tenantId:state.tenantId,branchId:state.branchId,name:name.trim(),category,stationId,pricePesewas:Math.round(price*100)});
-      toast(`${name.trim()} created in the live menu.`);return;
+    if (action === 'create-menu-item' || action === 'cancel-menu-item') {
+      if (state.busy) return;
+      state.menuEditor = action === 'create-menu-item';
+      state.menuDraft = {};
+      render();
+      if (state.menuEditor) app.querySelector('[data-form="menu-item"] [name="name"]')?.focus();
+      return;
     }
   }catch(error){state.busy=false;toast(error.message||'Action failed.',true);}
 }
@@ -353,9 +402,28 @@ app.addEventListener('submit',async event=>{
   clearError();
   state.authNotice = '';
   if (form.dataset.form === 'auth') state.authEmail = data.email.trim();
+  if (form.dataset.form === 'menu-item') state.menuDraft = { ...data, publish: data.publish || 'off' };
   state.busy = true;
   render();
   try{
+    if (form.dataset.form === 'menu-item') {
+      const pricePesewas = Math.round(Number(data.price) * 100);
+      if (!Number.isSafeInteger(pricePesewas) || pricePesewas < 1) throw new Error('Enter a valid price.');
+      const { itemId } = await command('createMenuItem', { tenantId: state.tenantId, branchId: state.branchId, name: data.name.trim(), category: data.category.trim(), stationId: data.stationId, pricePesewas });
+      state.menuEditor = false;
+      state.menuDraft = {};
+      if (data.publish === 'on') {
+        try {
+          await command('publishMenuItem', { tenantId: state.tenantId, branchId: state.branchId, itemId, published: true });
+        } catch {
+          toast('Item saved. Use Publish on its menu row to make it visible.', true);
+          state.busy = false;
+          render();
+          return;
+        }
+      }
+      toast('Menu item saved.');
+    }
     if(form.dataset.form==='pickup-settings'){
       await command('setPickupSettings',{tenantId:state.tenantId,branchId:state.branchId,settings:{asapEnabled:form.elements.namedItem('asapEnabled').checked,scheduledEnabled:form.elements.namedItem('scheduledEnabled').checked,openingTime:data.openingTime,closingTime:data.closingTime,slotMinutes:Number(data.slotMinutes),capacityPerSlot:Number(data.capacityPerSlot),leadMinutes:Number(data.leadMinutes),horizonDays:Number(data.horizonDays)}});
       toast('Pickup settings saved.');state.busy=false;render();return;
