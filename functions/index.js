@@ -204,14 +204,38 @@ exports.updateKitchenTicket = onCall({ region: REGION, maxInstances: 30 }, async
   if (!['acknowledged', 'preparing', 'ready', 'collected', 'recalled'].includes(status)) {
     throw new HttpsError('invalid-argument', 'Unsupported kitchen ticket status.');
   }
-  const ref = branchRef(tenantId, branchId).collection('kitchenTickets').doc(cleanText(ticketId, 'Ticket ID', 100));
+  const branch = branchRef(tenantId, branchId);
+  const ticketRef = branch.collection('kitchenTickets').doc(cleanText(ticketId, 'Ticket ID', 100));
   await db.runTransaction(async transaction => {
-    const snap = await transaction.get(ref);
-    if (!snap.exists) throw new HttpsError('not-found', 'Kitchen ticket not found.');
-    const orderRef = branchRef(tenantId, branchId).collection('orders').doc(snap.get('orderId'));
-    const orderSnap = await transaction.get(orderRef);
-    transaction.update(ref, { status, updatedAt: admin.firestore.FieldValue.serverTimestamp(), updatedBy: uid, ...(status === 'ready' ? { readyAt: admin.firestore.FieldValue.serverTimestamp() } : {}) });
-    if (orderSnap.exists && ['ready', 'collected'].includes(status)) transaction.update(orderRef, { status, updatedAt: admin.firestore.FieldValue.serverTimestamp(), ...(status === 'ready' ? { readyAt: admin.firestore.FieldValue.serverTimestamp() } : { collectedAt: admin.firestore.FieldValue.serverTimestamp() }) });
+    const ticket = await transaction.get(ticketRef);
+    if (!ticket.exists) throw new HttpsError('not-found', 'Kitchen ticket not found.');
+    const orderId = safeId(ticket.get('orderId'), 'Order ID');
+    const orderRef = branch.collection('orders').doc(orderId);
+    const order = await transaction.get(orderRef);
+    if (!order.exists) throw new HttpsError('not-found', 'The order for this ticket was not found.');
+    if (['cancelled', 'refunded', 'payment_review'].includes(order.get('status'))) {
+      throw new HttpsError('failed-precondition', 'This order is no longer in the kitchen queue.');
+    }
+    const stations = new Set((order.get('items') || []).map(item => item.stationId || 'hot-kitchen'));
+    const siblings = [...stations].map(station => branch.collection('kitchenTickets').doc(`${orderId}_${station}`))
+      .filter(ref => ref.id !== ticketRef.id);
+    const siblingTickets = siblings.length ? await transaction.getAll(...siblings) : [];
+    const statuses = [status, ...siblingTickets.map(sibling => sibling.get('status') || 'new')];
+    const allCollected = statuses.every(value => value === 'collected');
+    const allReady = statuses.every(value => ['ready', 'collected'].includes(value));
+    const anyStarted = statuses.some(value => ['preparing', 'ready', 'collected', 'recalled'].includes(value));
+    const orderStatus = allCollected ? 'collected' : allReady ? 'ready' : anyStarted ? 'preparing' : 'placed';
+    const now = admin.firestore.FieldValue.serverTimestamp();
+    const remove = admin.firestore.FieldValue.delete();
+    transaction.update(ticketRef, { status, updatedAt: now, updatedBy: uid, ...(status === 'ready' ? { readyAt: now } : {}) });
+    if (order.get('status') !== orderStatus) {
+      transaction.update(orderRef, {
+        status: orderStatus,
+        updatedAt: now,
+        readyAt: allReady ? order.get('readyAt') || now : remove,
+        collectedAt: allCollected ? now : remove,
+      });
+    }
   });
   return { ok: true };
 });
@@ -290,6 +314,10 @@ exports.getGuestMenu = onCall({ region: REGION, maxInstances: 30 }, async reques
   return { restaurantName: resolved.restaurant.name, branchName: resolved.branch.name, table: { id: resolved.table.id, label: resolved.table.label, seatCount: resolved.table.seatCount }, currency: 'GHS', paymentOptions: { momo: paystackEnabled(), sms: smsEnabled() }, menuItems };
 });
 
+function closedGuestSession() {
+  return new HttpsError('failed-precondition', 'This guest session is closed. Start a new guest session.', { reason: 'TABLE_SESSION_CLOSED' });
+}
+
 async function resolveDiningSession(rawToken) {
   if (typeof rawToken !== 'string' || rawToken.length < 32 || rawToken.length > 100) throw new HttpsError('invalid-argument', 'Guest session link is invalid.');
   const hash = crypto.createHash('sha256').update(rawToken).digest('hex');
@@ -298,7 +326,11 @@ async function resolveDiningSession(rawToken) {
   const access = accessSnap.data();
   const sessionRef = branchRef(access.tenantId, access.branchId).collection('diningSessions').doc(safeId(access.sessionId, 'Dining session ID'));
   const sessionSnap = await sessionRef.get();
-  if (!sessionSnap.exists || sessionSnap.get('status') !== 'open') throw new HttpsError('failed-precondition', 'This guest session is closed. Start a new guest session.');
+  if (!sessionSnap.exists || sessionSnap.get('status') !== 'open') throw closedGuestSession();
+  const tableSessionId = sessionSnap.get('tableSessionId');
+  if (!tableSessionId) throw closedGuestSession();
+  const tableSession = await sessionRef.parent.parent.collection('tableSessions').doc(safeId(tableSessionId, 'Table session ID')).get();
+  if (!tableSession.exists || !['open', 'billing'].includes(tableSession.get('status'))) throw closedGuestSession();
   return { access, sessionRef, session: sessionSnap.data() };
 }
 
@@ -307,6 +339,9 @@ function tableSessionKey(table) {
 }
 
 async function reserveActiveTableSession(transaction, branch, table) {
+  const fresh = await transaction.get(branch.collection('tables').doc(table.id));
+  if (!fresh.exists || fresh.get('enabled') !== true) throw new HttpsError('failed-precondition', 'This table is no longer accepting orders.');
+  table = { ...fresh.data(), id: fresh.id };
   const activeSessionKey = tableSessionKey(table);
   const activeRef = branch.collection('activeTableSessions').doc(activeSessionKey);
   const activeSnap = await transaction.get(activeRef);
@@ -418,6 +453,36 @@ exports.getPickupMenu = onCall({ region: REGION, maxInstances: 30 }, async reque
   return { restaurantName: resolved.profile.name, branchName: resolved.branch.name, currency: 'GHS', paymentOptions: { momo: paystackEnabled(), sms: smsEnabled() }, menuItems, pickup: { asapEnabled: resolved.branch.pickupSettings?.asapEnabled !== false, scheduledEnabled: resolved.branch.pickupSettings?.scheduledEnabled !== false, slots: slotData.slots } };
 });
 
+function checkoutReceipt(data, scope) {
+  if (data.checkoutId === undefined) return null;
+  if (typeof data.checkoutId !== 'string' || !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(data.checkoutId)) {
+    throw new HttpsError('invalid-argument', 'Invalid checkout reference. Reopen checkout and try again.');
+  }
+  const key = crypto.createHash('sha256').update(JSON.stringify([scope, data.checkoutId])).digest('hex');
+  const payload = Object.fromEntries(Object.entries(data).sort(([a], [b]) => a.localeCompare(b)));
+  const fingerprint = crypto.createHash('sha256').update(JSON.stringify(payload)).digest('hex');
+  return { ref: db.collection('checkoutReceipts').doc(key), fingerprint };
+}
+
+function checkoutReplay(receipt, snapshot) {
+  if (!snapshot?.exists) return null;
+  if (snapshot.get('fingerprint') !== receipt.fingerprint) {
+    throw new HttpsError('already-exists', 'This checkout reference already has a different order.');
+  }
+  return snapshot.get('response');
+}
+
+async function orderTransaction(action) {
+  try {
+    return await db.runTransaction(action);
+  } catch (error) {
+    if ([4, 10, 14].includes(error.code)) {
+      throw new HttpsError('unavailable', 'The restaurant is busy. Retry this checkout in a moment.', { reason: 'RETRY_CHECKOUT' });
+    }
+    throw error;
+  }
+}
+
 exports.submitPickupOrder = onCall({ region: REGION, maxInstances: 40 }, async request => {
   const guestName = cleanText(request.data?.guestName, 'Your name', 80);
   const phone = cleanText(request.data?.phone, 'Phone number', 20).replace(/[\s()-]/g, '');
@@ -434,6 +499,9 @@ exports.submitPickupOrder = onCall({ region: REGION, maxInstances: 40 }, async r
   const items = request.data?.items;
   if (!Array.isArray(items) || !items.length || items.length > 30) throw new HttpsError('invalid-argument', 'Add at least one item to your order.');
   const resolved = await resolvePickupRestaurant(request.data?.slug);
+  const receipt = checkoutReceipt(request.data, ['pickup', resolved.profile.tenantId, resolved.profile.branchId]);
+  const saved = receipt && checkoutReplay(receipt, await receipt.ref.get());
+  if (saved) return saved;
   const pickupSettings = resolved.branch.pickupSettings || {};
   if (mode === 'ASAP' && pickupSettings.asapEnabled === false) throw new HttpsError('failed-precondition', 'ASAP pickup is currently unavailable.');
   if (mode === 'SCHEDULED' && pickupSettings.scheduledEnabled === false) throw new HttpsError('failed-precondition', 'Scheduled pickup is currently unavailable.');
@@ -469,10 +537,14 @@ exports.submitPickupOrder = onCall({ region: REGION, maxInstances: 40 }, async r
   const slotRef = resolved.branchRef.collection('pickupSlots').doc(requestedSlotId);
   const status = paymentMethod === 'CASH' ? 'placed' : 'pending_payment';
   const startsAt = admin.firestore.Timestamp.fromDate(new Date(selectedSlot.startsAt));
-  await db.runTransaction(async transaction => {
+  const response = { orderId, orderToken, orderNumber, totalPesewas, currency: 'GHS', paymentMethod, status, pickupAt: selectedSlot.startsAt };
+  return orderTransaction(async transaction => {
+    const replay = receipt && checkoutReplay(receipt, await transaction.get(receipt.ref));
+    if (replay) return replay;
     const slotSnap = await transaction.get(slotRef);
     const occupied = Number(slotSnap.get('occupied') || 0);
     if (occupied >= settings.capacity) throw new HttpsError('failed-precondition', 'That pickup time just filled up. Choose another time.');
+    if (receipt) transaction.create(receipt.ref, { fingerprint: receipt.fingerprint, response, createdAt: admin.firestore.FieldValue.serverTimestamp() });
     transaction.set(slotRef, { startsAt, occupied: occupied + 1, capacity: settings.capacity, updatedAt: admin.firestore.FieldValue.serverTimestamp() }, { merge: true });
     transaction.create(db.doc(`publicOrderTokens/${tokenHash}`), { tenantId: resolved.profile.tenantId, branchId: resolved.profile.branchId, orderId, active: true, createdAt: admin.firestore.FieldValue.serverTimestamp() });
     transaction.create(orderRef, { orderNumber, fulfillmentType: 'PICKUP', pickupMode: mode, pickupSlotId: requestedSlotId, pickupAt: startsAt, guestName, phone, email, guestNote: note, smsOptIn, items: lineItems, totalPesewas, currency: 'GHS', paymentMethod, paymentStatus: paymentMethod === 'CASH' ? 'due' : 'pending', status, source: 'PICKUP_WEB', createdAt: admin.firestore.FieldValue.serverTimestamp(), updatedAt: admin.firestore.FieldValue.serverTimestamp() });
@@ -480,11 +552,11 @@ exports.submitPickupOrder = onCall({ region: REGION, maxInstances: 40 }, async r
       const grouped = new Map();
       for (const item of lineItems) grouped.set(item.stationId, [...(grouped.get(item.stationId) || []), item]);
       for (const [stationId, ticketItems] of grouped) transaction.create(resolved.branchRef.collection('kitchenTickets').doc(`${orderId}_${stationId}`), { orderId, orderNumber, fulfillmentType: 'PICKUP', pickupAt: startsAt, guestName, phone, stationId, items: ticketItems, status: 'new', createdAt: admin.firestore.FieldValue.serverTimestamp(), updatedAt: admin.firestore.FieldValue.serverTimestamp() });
-      transaction.create(resolved.branchRef.collection('serviceRequests').doc(`${orderId}_waiter`), { requestType: 'NEW_ORDER', note: `New pickup order ${orderNumber} is ready in the kitchen.`, guestName, phone, pickupAt: startsAt, pickupNumber: orderNumber, status: 'new', source: 'ORDER', orderId, createdAt: admin.firestore.FieldValue.serverTimestamp(), updatedAt: admin.firestore.FieldValue.serverTimestamp() });
+      transaction.create(resolved.branchRef.collection('serviceRequests').doc(`${orderId}_waiter`), { requestType: 'NEW_ORDER', note: `New pickup order ${orderNumber} was sent to the kitchen.`, guestName, phone, pickupAt: startsAt, pickupNumber: orderNumber, status: 'new', source: 'ORDER', orderId, createdAt: admin.firestore.FieldValue.serverTimestamp(), updatedAt: admin.firestore.FieldValue.serverTimestamp() });
       if (smsOptIn) transaction.create(resolved.branchRef.collection('smsOutbox').doc(`${orderId}_received`), { phone, message: `Hi ${guestName}, pickup order ${orderNumber} is received at ${resolved.profile.name}. Pickup: ${startsAt.toDate().toLocaleString('en-GH', { timeZone: 'Africa/Accra' })}. Total: GH₵ ${(totalPesewas / 100).toFixed(2)}.`, status: 'queued', purpose: 'ORDER_RECEIVED', createdAt: admin.firestore.FieldValue.serverTimestamp() });
     }
+    return response;
   });
-  return { orderId, orderToken, orderNumber, totalPesewas, currency: 'GHS', paymentMethod, status, pickupAt: selectedSlot.startsAt };
 });
 
 exports.submitGuestOrder = onCall({ region: REGION, maxInstances: 40 }, async request => {
@@ -503,6 +575,9 @@ exports.submitGuestOrder = onCall({ region: REGION, maxInstances: 40 }, async re
   const items = request.data?.items;
   if (!Array.isArray(items) || !items.length || items.length > 30) throw new HttpsError('invalid-argument', 'Add at least one item to your order.');
   const resolved = await resolveGuestTable(tableToken);
+  const receipt = checkoutReceipt(request.data, ['table', resolved.token.tenantId, resolved.token.branchId, resolved.table.id]);
+  const saved = receipt && checkoutReplay(receipt, await receipt.ref.get());
+  if (saved) return saved;
   let guestSession = null;
   if (request.data?.guestSessionToken) {
     guestSession = await resolveDiningSession(request.data.guestSessionToken);
@@ -544,18 +619,23 @@ exports.submitGuestOrder = onCall({ region: REGION, maxInstances: 40 }, async re
   };
   const orderRef = branchRef(resolved.token.tenantId, resolved.token.branchId).collection('orders').doc(orderId);
   const branch = branchRef(resolved.token.tenantId, resolved.token.branchId);
-  await db.runTransaction(async transaction => {
+  const response = { orderId, orderNumber, totalPesewas, currency: 'GHS', paymentMethod, status, guestName, phone, email };
+  return orderTransaction(async transaction => {
+    const replay = receipt && checkoutReplay(receipt, await transaction.get(receipt.ref));
+    if (replay) return replay;
     let isAddOn = false;
     let guestSessionSnap = null;
     if (guestSession) {
       guestSessionSnap = await transaction.get(guestSession.sessionRef);
-      if (!guestSessionSnap.exists || guestSessionSnap.get('status') !== 'open') throw new HttpsError('failed-precondition', 'This guest session is closed. Start a new guest session.');
+      if (!guestSessionSnap.exists || guestSessionSnap.get('status') !== 'open') throw closedGuestSession();
       isAddOn = Number(guestSessionSnap.get('orderCount') || 0) > 0;
     }
     const tableSession = await reserveActiveTableSession(transaction, branch, resolved.table);
+    if (guestSessionSnap && (tableSession.isNew || guestSessionSnap.get('tableSessionId') !== tableSession.id)) throw closedGuestSession();
     writeNewTableSession(transaction, branch, tableSession, '', totalPesewas);
     if (!tableSession.isNew) transaction.update(tableSession.ref || branch.collection('tableSessions').doc(tableSession.id), { orderCount: admin.firestore.FieldValue.increment(1), totalOrderPesewas: admin.firestore.FieldValue.increment(totalPesewas), updatedAt: admin.firestore.FieldValue.serverTimestamp() });
     if (guestSessionSnap) transaction.update(guestSession.sessionRef, { orderCount: admin.firestore.FieldValue.increment(1), tableSessionId: tableSession.id, ...(guestSessionSnap.get('email') ? {} : email ? { email } : {}), updatedAt: admin.firestore.FieldValue.serverTimestamp() });
+    if (receipt) transaction.create(receipt.ref, { fingerprint: receipt.fingerprint, response, createdAt: admin.firestore.FieldValue.serverTimestamp() });
     transaction.create(orderRef, { ...order, tableSessionId: tableSession.id, source: isAddOn ? 'SESSION_ADD_ON' : 'TABLE_QR_NFC' });
     if (paymentMethod === 'CASH') {
       const grouped = new Map();
@@ -565,12 +645,12 @@ exports.submitGuestOrder = onCall({ region: REGION, maxInstances: 40 }, async re
         diningSessionId: guestSession?.access.sessionId || '', guestName, stationId, source: isAddOn ? 'SESSION_ADD_ON' : 'GUEST_QR_NFC', items: ticketItems, status: 'new', createdAt: admin.firestore.FieldValue.serverTimestamp(), updatedAt: admin.firestore.FieldValue.serverTimestamp(),
       });
       transaction.create(branch.collection('serviceRequests').doc(`${orderId}_waiter`), {
-        requestType: 'NEW_ORDER', note: `${isAddOn ? 'Additional' : 'New'} QR order ${orderNumber} is ready in the kitchen.`, guestName, tableId: resolved.table.id, tableLabel: resolved.table.label, diningSessionId: guestSession?.access.sessionId || '', status: 'new', source: isAddOn ? 'SESSION_ADD_ON' : 'ORDER', orderId, createdAt: admin.firestore.FieldValue.serverTimestamp(), updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+        requestType: 'NEW_ORDER', note: `${isAddOn ? 'Additional' : 'New'} QR order ${orderNumber} was sent to the kitchen.`, guestName, tableId: resolved.table.id, tableLabel: resolved.table.label, diningSessionId: guestSession?.access.sessionId || '', status: 'new', source: isAddOn ? 'SESSION_ADD_ON' : 'ORDER', orderId, createdAt: admin.firestore.FieldValue.serverTimestamp(), updatedAt: admin.firestore.FieldValue.serverTimestamp(),
       });
       if (smsOptIn) transaction.create(branch.collection('smsOutbox').doc(`${orderId}_received`), { phone, message: `Hi ${guestName}, we received order ${orderNumber} at ${resolved.restaurant.name}. Total: GH₵ ${(totalPesewas/100).toFixed(2)}.`, status: 'queued', purpose: 'ORDER_RECEIVED', createdAt: admin.firestore.FieldValue.serverTimestamp() });
     }
+    return response;
   });
-  return { orderId, orderNumber, totalPesewas, currency: 'GHS', paymentMethod, status, guestName, phone, email };
 });
 
 exports.createBillShares = onCall({ region: REGION, maxInstances: 20 }, async request => {
@@ -992,7 +1072,7 @@ exports.paystackWebhook = onRequest({ region: REGION, maxInstances: 10, secrets:
       }
       const pickup = order.fulfillmentType === 'PICKUP';
       const pickupTime = order.pickupAt?.toDate?.()?.toLocaleString('en-GH', { timeZone: 'Africa/Accra' }) || '';
-      transaction.create(ref.collection('serviceRequests').doc(`${orderId}_waiter`), { requestType: 'NEW_ORDER', note: pickup ? `Paid pickup order ${order.orderNumber} is ready in the kitchen for ${pickupTime}.` : `${order.source === 'SESSION_ADD_ON' ? 'Additional' : 'New'} QR order ${order.orderNumber} is paid and ready in the kitchen.`, guestName: order.guestName, phone: order.phone || '', tableId: order.tableId || '', tableLabel: order.tableLabel || '', diningSessionId: order.diningSessionId || '', pickupAt: order.pickupAt || null, pickupNumber: pickup ? order.orderNumber : '', status: 'new', source: order.source || 'ORDER', orderId, createdAt: admin.firestore.FieldValue.serverTimestamp(), updatedAt: admin.firestore.FieldValue.serverTimestamp() });
+      transaction.create(ref.collection('serviceRequests').doc(`${orderId}_waiter`), { requestType: 'NEW_ORDER', note: pickup ? `Paid pickup order ${order.orderNumber} is ready in the kitchen for ${pickupTime}.` : `${order.source === 'SESSION_ADD_ON' ? 'Additional' : 'New'} QR order ${order.orderNumber} is paid and was sent to the kitchen.`, guestName: order.guestName, phone: order.phone || '', tableId: order.tableId || '', tableLabel: order.tableLabel || '', diningSessionId: order.diningSessionId || '', pickupAt: order.pickupAt || null, pickupNumber: pickup ? order.orderNumber : '', status: 'new', source: order.source || 'ORDER', orderId, createdAt: admin.firestore.FieldValue.serverTimestamp(), updatedAt: admin.firestore.FieldValue.serverTimestamp() });
       if (order.smsOptIn) transaction.create(ref.collection('smsOutbox').doc(`${orderId}_received`), { phone: order.phone, message: pickup ? `Hi ${order.guestName}, pickup order ${order.orderNumber} is received. Pickup: ${pickupTime}. Total: GH₵ ${(order.totalPesewas/100).toFixed(2)}.` : `Hi ${order.guestName}, we received order ${order.orderNumber}. Total: GH₵ ${(order.totalPesewas/100).toFixed(2)}.`, status: 'queued', purpose: 'ORDER_RECEIVED', createdAt: admin.firestore.FieldValue.serverTimestamp() });
     });
     return res.status(200).send('OK');
