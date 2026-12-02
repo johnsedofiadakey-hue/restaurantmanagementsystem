@@ -50,3 +50,5 @@ dialog.guest-checkout::backdrop { background: transparent; }
 .guest-checkout input:not([type=radio]), .guest-checkout select, .guest-checkout textarea, .auth-form input { font-size: 16px; min-height: 44px; }
 .guest-checkout h2 { padding-right: 42px; }
 .guest-cart { bottom: max(14px, env(safe-area-inset-bottom)); }
+
+.staff-invite-share { margin-top: 16px; }
