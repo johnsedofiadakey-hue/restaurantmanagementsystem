@@ -26,6 +26,7 @@ const icons = {
 const icon = (name, size = 18) => `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${icons[name] || icons.grid}</svg>`;
 const esc = value => String(value ?? '').replace(/[&<>"']/g, char => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[char]));
 const app = document.querySelector('#app');
+const staffInviteToken = new URLSearchParams(location.search).get('invite') || '';
 const money = pesewas => `GH₵ ${(Number(pesewas || 0) / 100).toLocaleString('en-GH', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 const dateTime = value => {
   const date = value?.toDate ? value.toDate() : value ? new Date(value) : null;
@@ -42,13 +43,13 @@ const state = {
   phase: 'loading', page: 'overview', authMode: 'signin', authEmail: '', authNotice: '', user: null, memberships: [], activeMembership: null,
   tenantId: null, branchId: null, branch: null, tables: [], orders: [], kitchenTickets: [],
   serviceRequests: [], menuItems: [], requestsLoaded: false, firebaseError: '', uiError: '', busy: false, soundEnabled: true,
-  showNotifications: false, menuEditor: false, menuDraft: {}, tableQr: null, floorEdit: false, selectedFloorTables: [], selectedTableId: '', unsubAuth: null, unsubMemberships: null, unsubBranch: null,
+  showNotifications: false, staffInviteUrl: '', staffInviteDraft: {}, menuEditor: false, menuDraft: {}, tableQr: null, floorEdit: false, selectedFloorTables: [], selectedTableId: '', unsubAuth: null, unsubMemberships: null, unsubBranch: null,
 };
 const navGroups = [
   { label: 'SERVICE', items: [['overview', 'Overview', 'grid'], ['floor', 'Floor & tables', 'floor'], ['orders', 'Orders', 'receipt'], ['kitchen', 'Kitchen display', 'chef'], ['pickup', 'Pickup orders', 'bag']] },
-  { label: 'MANAGE', items: [['menu', 'Menu & availability', 'menu'], ['team', 'Team & reports', 'users'], ['settings', 'Settings', 'settings']] },
+  { label: 'MANAGE', items: [['menu', 'Menu & availability', 'menu'], ['team', 'Team', 'users'], ['settings', 'Settings', 'settings']] },
 ];
-const pageTitles = { overview: 'Overview', floor: 'Floor & tables', orders: 'Orders', kitchen: 'Kitchen display', pickup: 'Pickup orders', menu: 'Menu & availability', team: 'Team & reports', settings: 'Settings' };
+const pageTitles = { overview: 'Overview', floor: 'Floor & tables', orders: 'Orders', kitchen: 'Kitchen display', pickup: 'Pickup orders', menu: 'Menu & availability', team: 'Team', settings: 'Settings' };
 
 function toast(message, error = false) {
   const root = document.querySelector('#toast-root');
@@ -69,11 +70,11 @@ function renderAuth() {
   const signup = state.authMode === 'signup';
   const reset = state.authMode === 'reset';
   const disabled = state.busy ? 'disabled' : '';
-  const title = verify ? 'Verify your email' : reset ? 'Reset your password' : signup ? 'Create your owner account' : 'Sign in to your restaurant';
+  const title = verify ? 'Verify your email' : reset ? 'Reset your password' : signup ? (staffInviteToken ? 'Create your staff account' : 'Create your owner account') : 'Sign in to your restaurant';
   const copy = verify
     ? `Verify ${esc(state.user?.email || '')} to continue. Send a new verification email if you need one.`
     : reset ? 'Enter the email address you sign in with.'
-    : signup ? 'Set up the first owner account for your restaurant workspace.'
+    : signup ? (staffInviteToken ? 'Use the email address the restaurant owner invited.' : 'Set up the first owner account for your restaurant workspace.')
     : 'Access your branch, floor, orders, and kitchen screens.';
   const emailField = `<label>Email address<input type="email" name="email" autocomplete="email" required placeholder="you@restaurant.com" value="${esc(state.authEmail)}" /></label>`;
   const passwordField = `<label>Password<input type="password" name="password" autocomplete="${signup ? 'new-password' : 'current-password'}" ${signup ? 'minlength="8"' : ''} required /></label>`;
@@ -89,8 +90,8 @@ function renderAuth() {
       <button class="primary-button auth-submit" type="submit" ${disabled}>${submitLabel} ${icon('arrow', 15)}</button>
     </form>
     ${!reset && !signup ? '<div class="auth-switch"><button data-action="reset-auth">Forgot password?</button></div>' : ''}
-    <div class="auth-switch">${signup ? 'Already have an account?' : reset ? '' : 'Setting up a new restaurant?'}
-      <button data-action="toggle-auth">${reset ? 'Back to sign in' : signup ? 'Sign in' : 'Create owner account'}</button>
+    <div class="auth-switch">${signup ? 'Already have an account?' : reset ? '' : staffInviteToken ? 'New to Kora Table?' : 'Setting up a new restaurant?'}
+      <button data-action="toggle-auth">${reset ? 'Back to sign in' : signup ? 'Sign in' : staffInviteToken ? 'Create staff account' : 'Create owner account'}</button>
     </div>`;
   return `<main class="auth-shell"><div class="auth-brand"><div class="brand-mark">${icon('chef', 19)}</div><div><strong>kora<span>table</span></strong><small>RESTAURANT OPERATIONS</small></div></div>
     <section class="auth-card"><span class="eyebrow">SECURE STAFF ACCESS</span><h1>${title}</h1><p class="auth-copy">${copy}</p>
@@ -200,7 +201,36 @@ function renderMenuEditor() {
 function renderMenu() {
   return `${pageHeader('Menu & availability','Live menu items for this branch.',`<button class="primary-button" data-action="create-menu-item">${icon('plus',15)} Add item</button>`)}${renderMenuEditor()}${state.menuItems.length?`<section class="panel menu-panel"><div class="table-wrap"><table class="orders-table"><thead><tr><th>ITEM</th><th>CATEGORY</th><th>PRICE</th><th>STATION</th><th>GUEST MENU</th><th>AVAILABILITY</th></tr></thead><tbody>${state.menuItems.map(item=>`<tr><td><strong>${esc(item.name)}</strong></td><td>${esc(item.category||'—')}</td><td class="amount">${money(item.pricePesewas)}</td><td>${esc(item.stationId||'—')}</td><td><button class="publish-item ${item.published?'published':''}" data-menu-publish="${esc(item.id)}">${item.published?'Published':'Publish'}</button></td><td><button class="switch ${item.available?'on':''}" data-menu-toggle="${esc(item.id)}"><i></i></button><span class="availability-text">${item.available?'Available':'Sold out'}</span></td></tr>`).join('')}</tbody></table></div></section>`:liveEmpty('No menu items yet','Add the restaurant’s real menu. Prices are stored and validated by the backend before an order is accepted.','<button class="primary-button" data-action="create-menu-item">Add first menu item</button>')}`;
 }
-function renderTeam() { return `${pageHeader('Team & reports','Memberships and live branch activity.')}${liveEmpty('Staff management is not connected yet','This workspace currently includes the restaurant owner account only. Staff invitations, role assignments, and reporting are not enabled in this build.')}`; }
+function renderTeam() {
+  const draft = state.staffInviteDraft;
+  const roles = [['MANAGER', 'Manager'], ['KITCHEN', 'Kitchen'], ['WAITER', 'Waiter'], ['CASHIER', 'Cashier'], ['MENU_EDITOR', 'Menu editor']];
+  return `${pageHeader('Team', 'Give staff access to this branch.')}
+    ${state.activeMembership?.role !== 'OWNER' ? liveEmpty('Ask the owner to invite staff', 'Only the restaurant owner can create an invitation.') : `
+    <section class="panel menu-editor" aria-labelledby="invite-staff-title">
+      <h2 id="invite-staff-title">Invite staff</h2>
+      <p class="auth-copy">Create a link for one staff member. They must sign in with the email you enter. The link expires after seven days.</p>
+      ${state.uiError ? `<div class="auth-error" role="alert">${esc(state.uiError)}</div>` : ''}
+      <form class="auth-form" data-form="create-invite">
+        <label>Staff email<input type="email" name="email" autocomplete="off" value="${esc(draft.email || '')}" required /></label>
+        <label>Role<select name="role">${roles.map(([id, label]) => `<option value="${id}" ${draft.role === id ? 'selected' : ''}>${label}</option>`).join('')}</select></label>
+        <div><button class="primary-button" type="submit" ${state.busy ? 'disabled' : ''}>${state.busy ? 'Creating…' : 'Create invitation link'}</button></div>
+      </form>
+      ${state.staffInviteUrl ? `<div class="auth-form staff-invite-share">
+        <label>Invitation link<input type="url" value="${esc(state.staffInviteUrl)}" readonly /></label>
+        <div><button class="secondary-button" data-action="copy-staff-invite">Copy invitation</button></div>
+      </div>` : ''}
+    </section>`}`;
+}
+function renderStaffInvite() {
+  return `<main class="auth-shell"><section class="auth-card"><h1>Accept staff invitation</h1>
+    <p class="auth-copy">You’re signed in as ${esc(state.user?.email || '')}. Accept to open the restaurant branch you were invited to.</p>
+    ${state.uiError ? `<div class="auth-error" role="alert">${esc(state.uiError)}</div>` : ''}
+    <form class="auth-form" data-form="accept-invite">
+      <button class="primary-button auth-submit" type="submit" ${state.busy ? 'disabled' : ''}>${state.busy ? 'Accepting…' : 'Accept invitation'}</button>
+    </form>
+    <div class="auth-switch"><button data-action="signout">Use another account</button> · <a href="/">Return to Kora Table</a></div>
+  </section></main>`;
+}
 function renderSettings() {
   const pickupUrl=state.branch?.publicSlug?`${location.origin}/?pickup=${encodeURIComponent(state.branch.publicSlug)}`:'';
   const pickup=state.branch?.pickupSettings||{};
@@ -220,6 +250,7 @@ function render() {
   if(state.phase==='setup'){app.innerHTML=renderSetup();return;}
   if(state.phase==='loading'){app.innerHTML='<main class="auth-shell"><div class="loader-mark">'+icon('chef',20)+'</div><p class="auth-copy">Connecting to Firebase…</p></main>';return;}
   if(state.phase==='auth'||state.phase==='verify'){app.innerHTML=renderAuth();return;}
+  if(state.phase==='invite'){app.innerHTML=renderStaffInvite();return;}
   if(state.phase==='onboarding'){app.innerHTML=renderOnboarding();return;}
   if(state.phase==='no-membership'){app.innerHTML=`<main class="auth-shell"><section class="auth-card"><span class="eyebrow">ACCESS REQUIRED</span><h1>No restaurant workspace assigned</h1><p class="auth-copy">Your account is verified, but it has no active restaurant membership. Ask the restaurant owner to invite you, or sign in with the owner account.</p><button class="secondary-button" data-action="signout">${icon('logout',15)} Sign out</button></section></main>`;return;}
   app.innerHTML=renderShell();
@@ -276,6 +307,7 @@ async function start() {
       state.firebaseError='';
       if(!user){state.phase='auth';render();return;}
       if(!user.emailVerified){state.phase='verify';render();return;}
+      if(staffInviteToken){state.phase='invite';render();return;}
       state.phase='loading';render();
       state.unsubMemberships=await watchMemberships(user.uid,chooseMemberships,onFirebaseError);
     },onFirebaseError);
@@ -331,6 +363,15 @@ async function handleAction(action,target){
     if(action==='close-notifications'){state.showNotifications=false;render();return;}
     if(action==='close-table-qr'){state.tableQr=null;render();return;}
     if(action==='copy-table-link'){await navigator.clipboard.writeText(state.tableQr.url);toast('Guest link copied. Write this URL to the NFC tag.');return;}
+    if (action === 'copy-staff-invite') {
+      try {
+        await navigator.clipboard.writeText(state.staffInviteUrl);
+        toast('Invitation copied. Send it to the staff member you invited.');
+      } catch {
+        toast('Clipboard unavailable. Select and copy the invitation link.', true);
+      }
+      return;
+    }
     if (action === 'copy-pickup-link') {
       if (!state.branch?.publicMenuPublished) return;
       try {
@@ -402,10 +443,20 @@ app.addEventListener('submit',async event=>{
   clearError();
   state.authNotice = '';
   if (form.dataset.form === 'auth') state.authEmail = data.email.trim();
+  if (form.dataset.form === 'create-invite') { state.staffInviteDraft = data; state.staffInviteUrl = ''; }
   if (form.dataset.form === 'menu-item') state.menuDraft = { ...data, publish: data.publish || 'off' };
   state.busy = true;
   render();
   try{
+    if (form.dataset.form === 'create-invite') {
+      const invite = await command('createStaffInvite', { tenantId: state.tenantId, branchId: state.branchId, email: data.email, role: data.role });
+      state.staffInviteUrl = `${location.origin}/?invite=${encodeURIComponent(invite.token)}`;
+    }
+    if (form.dataset.form === 'accept-invite') {
+      await command('acceptStaffInvite', { inviteToken: staffInviteToken });
+      location.assign('/');
+      return;
+    }
     if (form.dataset.form === 'menu-item') {
       const pricePesewas = Math.round(Number(data.price) * 100);
       if (!Number.isSafeInteger(pricePesewas) || pricePesewas < 1) throw new Error('Enter a valid price.');
