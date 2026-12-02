@@ -15,7 +15,15 @@ const ROLE = Object.freeze({ OWNER: 'OWNER', MANAGER: 'MANAGER', CASHIER: 'CASHI
 const PAYSTACK_SECRET_KEY = defineSecret('PAYSTACK_SECRET_KEY');
 const PAYSTACK_WEBHOOK_SECRET = defineSecret('PAYSTACK_WEBHOOK_SECRET');
 const MNOTIFY_API_KEY = defineSecret('MNOTIFY_API_KEY');
-const MNOTIFY_SENDER_ID = defineString('MNOTIFY_SENDER_ID');
+const MNOTIFY_SENDER_ID = defineString('MNOTIFY_SENDER_ID', { default: '' });
+const paystackEnabled = () => process.env.KORA_PAYSTACK_ENABLED === 'true';
+const smsEnabled = () => process.env.KORA_SMS_ENABLED === 'true';
+
+function requirePaystack() {
+  if (!paystackEnabled()) {
+    throw new HttpsError('failed-precondition', 'Mobile Money is currently unavailable. Please pay at the counter.');
+  }
+}
 
 function requireUser(request) {
   if (!request.auth?.uid) throw new HttpsError('unauthenticated', 'Sign in to continue.');
@@ -279,7 +287,7 @@ exports.getGuestMenu = onCall({ region: REGION, maxInstances: 30 }, async reques
     const data = doc.data();
     return { id: doc.id, name: data.name, description: data.description || '', category: data.category, pricePesewas: data.pricePesewas, imageUrl: data.imageUrl || '', dietaryTags: data.dietaryTags || [] };
   });
-  return { restaurantName: resolved.restaurant.name, branchName: resolved.branch.name, table: { id: resolved.table.id, label: resolved.table.label, seatCount: resolved.table.seatCount }, currency: 'GHS', menuItems };
+  return { restaurantName: resolved.restaurant.name, branchName: resolved.branch.name, table: { id: resolved.table.id, label: resolved.table.label, seatCount: resolved.table.seatCount }, currency: 'GHS', paymentOptions: { momo: paystackEnabled(), sms: smsEnabled() }, menuItems };
 });
 
 async function resolveDiningSession(rawToken) {
@@ -407,7 +415,7 @@ exports.getPickupMenu = onCall({ region: REGION, maxInstances: 30 }, async reque
     const data = doc.data();
     return { id: doc.id, name: data.name, description: data.description || '', category: data.category, pricePesewas: data.pricePesewas, imageUrl: data.imageUrl || '', dietaryTags: data.dietaryTags || [] };
   });
-  return { restaurantName: resolved.profile.name, branchName: resolved.branch.name, currency: 'GHS', menuItems, pickup: { asapEnabled: resolved.branch.pickupSettings?.asapEnabled !== false, scheduledEnabled: resolved.branch.pickupSettings?.scheduledEnabled !== false, slots: slotData.slots } };
+  return { restaurantName: resolved.profile.name, branchName: resolved.branch.name, currency: 'GHS', paymentOptions: { momo: paystackEnabled(), sms: smsEnabled() }, menuItems, pickup: { asapEnabled: resolved.branch.pickupSettings?.asapEnabled !== false, scheduledEnabled: resolved.branch.pickupSettings?.scheduledEnabled !== false, slots: slotData.slots } };
 });
 
 exports.submitPickupOrder = onCall({ region: REGION, maxInstances: 40 }, async request => {
@@ -416,12 +424,13 @@ exports.submitPickupOrder = onCall({ region: REGION, maxInstances: 40 }, async r
   const email = typeof request.data?.email === 'string' ? request.data.email.trim().toLowerCase() : '';
   if (!/^[+]?[0-9]{9,15}$/.test(phone)) throw new HttpsError('invalid-argument', 'Enter a valid phone number.');
   const paymentMethod = request.data?.paymentMethod;
+  if (paymentMethod === 'MOMO') requirePaystack();
   if (!['CASH', 'MOMO'].includes(paymentMethod)) throw new HttpsError('invalid-argument', 'Choose Paystack Mobile Money or payment at the counter.');
   if (paymentMethod === 'MOMO' && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) throw new HttpsError('invalid-argument', 'A valid email address is required for Paystack Mobile Money.');
   const mode = request.data?.mode;
   if (!['ASAP', 'SCHEDULED'].includes(mode)) throw new HttpsError('invalid-argument', 'Choose ASAP or a scheduled pickup time.');
   const note = typeof request.data?.note === 'string' ? request.data.note.trim().slice(0, 400) : '';
-  const smsOptIn = request.data?.smsOptIn === true;
+  const smsOptIn = smsEnabled() && request.data?.smsOptIn === true;
   const items = request.data?.items;
   if (!Array.isArray(items) || !items.length || items.length > 30) throw new HttpsError('invalid-argument', 'Add at least one item to your order.');
   const resolved = await resolvePickupRestaurant(request.data?.slug);
@@ -486,10 +495,11 @@ exports.submitGuestOrder = onCall({ region: REGION, maxInstances: 40 }, async re
   let email = requestedEmail;
   if (!/^\+?[0-9]{9,15}$/.test(phone)) throw new HttpsError('invalid-argument', 'Enter a valid phone number.');
   const paymentMethod = request.data?.paymentMethod;
+  if (paymentMethod === 'MOMO') requirePaystack();
   if (!['CASH', 'MOMO'].includes(paymentMethod)) throw new HttpsError('invalid-argument', 'Choose cash or Mobile Money.');
   if (paymentMethod === 'MOMO' && !request.data?.guestSessionToken && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) throw new HttpsError('invalid-argument', 'A valid email address is required to start the Paystack Mobile Money payment.');
   const note = typeof request.data?.note === 'string' ? request.data.note.trim().slice(0, 400) : '';
-  const smsOptIn = request.data?.smsOptIn === true;
+  const smsOptIn = smsEnabled() && request.data?.smsOptIn === true;
   const items = request.data?.items;
   if (!Array.isArray(items) || !items.length || items.length > 30) throw new HttpsError('invalid-argument', 'Add at least one item to your order.');
   const resolved = await resolveGuestTable(tableToken);
@@ -564,6 +574,7 @@ exports.submitGuestOrder = onCall({ region: REGION, maxInstances: 40 }, async re
 });
 
 exports.createBillShares = onCall({ region: REGION, maxInstances: 20 }, async request => {
+  requirePaystack();
   const resolved = await resolveGuestTable(request.data?.tableToken);
   const orderId = safeId(request.data?.orderId, 'Order ID');
   const mode = request.data?.mode;
@@ -632,6 +643,7 @@ exports.getTableSessionBill = onCall({ region: REGION, maxInstances: 30 }, async
 });
 
 exports.createTableBillShares = onCall({ region: REGION, maxInstances: 20 }, async request => {
+  requirePaystack();
   const resolved = await resolveGuestTable(request.data?.tableToken);
   const tableSessionId = safeId(request.data?.tableSessionId, 'Table session ID');
   const mode = request.data?.mode;
@@ -768,7 +780,7 @@ async function resolveBillToken(rawToken) {
 exports.getBillShare = onCall({ region: REGION, maxInstances: 30 }, async request => {
   const resolved = await resolveBillToken(request.data?.billToken);
   const branch = await branchRef(resolved.data.tenantId, resolved.data.branchId).get();
-  return { restaurantName: branch.get('name') || 'Restaurant', branchName: branch.get('name') || 'Branch', orderNumber: resolved.order.orderNumber, guestName: resolved.share.guestName, amountPesewas: resolved.share.amountPesewas, items: resolved.share.items || [], paymentStatus: resolved.share.paymentStatus, status: resolved.share.status, currency: resolved.order.currency || 'GHS' };
+  return { restaurantName: branch.get('name') || 'Restaurant', branchName: branch.get('name') || 'Branch', orderNumber: resolved.order.orderNumber, guestName: resolved.share.guestName, amountPesewas: resolved.share.amountPesewas, items: resolved.share.items || [], paymentStatus: resolved.share.paymentStatus, status: resolved.share.status, currency: resolved.order.currency || 'GHS', paymentOptions: { momo: paystackEnabled(), sms: smsEnabled() } };
 });
 
 exports.submitGuestServiceRequest = onCall({ region: REGION, maxInstances: 30 }, async request => {
@@ -832,6 +844,7 @@ exports.publishRestaurant = onCall({ region: REGION, maxInstances: 10 }, async r
 });
 
 exports.initializePaystackMomo = onCall({ region: REGION, maxInstances: 20, secrets: [PAYSTACK_SECRET_KEY] }, async request => {
+  requirePaystack();
   const orderId = safeId(request.data?.orderId, 'Order ID');
   let tenantId, branchId;
   if (request.data?.orderToken) {
@@ -860,6 +873,7 @@ exports.initializePaystackMomo = onCall({ region: REGION, maxInstances: 20, secr
 });
 
 exports.initializeBillShareMomo = onCall({ region: REGION, maxInstances: 20, secrets: [PAYSTACK_SECRET_KEY] }, async request => {
+  requirePaystack();
   const resolved = await resolveBillToken(request.data?.billToken);
   if (resolved.share.paymentStatus !== 'pending' || resolved.order.paymentStatus === 'succeeded') throw new HttpsError('failed-precondition', 'This share has already been paid or is no longer payable.');
   if (!['mtn', 'atl', 'vod'].includes(request.data?.provider || 'mtn')) throw new HttpsError('invalid-argument', 'Choose a supported Ghana Mobile Money network.');
@@ -871,7 +885,7 @@ exports.initializeBillShareMomo = onCall({ region: REGION, maxInstances: 20, sec
   });
   const result = await response.json();
   if (!response.ok || !result.status) throw new HttpsError('unavailable', result.message || 'Paystack could not start the Mobile Money prompt.');
-  await resolved.shareRef.update({ paymentReference: reference, smsOptIn: request.data?.smsOptIn === true, paymentPromptStartedAt: admin.firestore.FieldValue.serverTimestamp(), updatedAt: admin.firestore.FieldValue.serverTimestamp() });
+  await resolved.shareRef.update({ paymentReference: reference, smsOptIn: smsEnabled() && request.data?.smsOptIn === true, paymentPromptStartedAt: admin.firestore.FieldValue.serverTimestamp(), updatedAt: admin.firestore.FieldValue.serverTimestamp() });
   return { reference, status: result.data.status || 'pay_offline', message: result.data.display_text || result.message || 'Approve the prompt on your phone.' };
 });
 
