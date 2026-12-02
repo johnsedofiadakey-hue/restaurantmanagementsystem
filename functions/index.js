@@ -156,15 +156,43 @@ exports.createTable = onCall({ region: REGION, maxInstances: 20 }, async request
   const token = crypto.randomBytes(32).toString('base64url');
   const tokenHash = crypto.createHash('sha256').update(token).digest('hex');
   const now = admin.firestore.FieldValue.serverTimestamp();
+  const clamp = value => Math.max(0, Math.min(100, Number(value) || 0));
   const batch = db.batch();
   batch.create(branchRef(tenantId, branchId).collection('tables').doc(tableId), {
     label, shape, seatCount, area, status: 'available', enabled: true,
-    position: { x: Number(request.data?.x) || 0, y: Number(request.data?.y) || 0, rotation: 0 },
+    position: { x: clamp(request.data?.x), y: clamp(request.data?.y), rotation: 0 },
     createdAt: now, updatedAt: now, createdBy: uid,
   });
   batch.create(db.doc(`publicTableTokens/${tokenHash}`), { tenantId, branchId, tableId, active: true, createdAt: now });
+  batch.create(db.collection('privateTableLinks').doc(tableId), { tenantId, branchId, token, createdAt: now });
   await batch.commit();
   return { tableId, tableToken: token, guestUrl: `${request.data?.guestBaseUrl || ''}/?table=${encodeURIComponent(token)}` };
+});
+
+exports.getTableGuestLink = onCall({ region: REGION, maxInstances: 20 }, async request => {
+  const uid = requireUser(request);
+  const { tenantId, branchId } = request.data || {};
+  const branch = branchRef(tenantId, branchId);
+  await requireMembership(uid, tenantId, branchId, [ROLE.OWNER, ROLE.MANAGER]);
+  const tableId = safeId(request.data?.tableId, 'Table ID');
+  const tableRef = branch.collection('tables').doc(tableId);
+  const linkRef = db.collection('privateTableLinks').doc(tableId);
+
+  return db.runTransaction(async transaction => {
+    const [table, link] = await transaction.getAll(tableRef, linkRef);
+    if (!table.exists || table.get('enabled') !== true) throw new HttpsError('not-found', 'This table is unavailable.');
+    if (link.exists) {
+      if (link.get('tenantId') !== tenantId || link.get('branchId') !== branchId) throw new HttpsError('permission-denied', 'This link belongs to another branch.');
+      return { tableToken: link.get('token'), label: table.get('label') };
+    }
+    // Older tables stored only a hash, so create one reusable link without retiring their printed codes.
+    const token = crypto.randomBytes(32).toString('base64url');
+    const hash = crypto.createHash('sha256').update(token).digest('hex');
+    const createdAt = admin.firestore.FieldValue.serverTimestamp();
+    transaction.create(linkRef, { tenantId, branchId, token, createdAt });
+    transaction.create(db.collection('publicTableTokens').doc(hash), { tenantId, branchId, tableId, active: true, createdAt });
+    return { tableToken: token, label: table.get('label') };
+  });
 });
 
 exports.updateTableLayout = onCall({ region: REGION, maxInstances: 20 }, async request => {
