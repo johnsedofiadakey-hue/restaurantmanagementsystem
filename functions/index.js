@@ -142,10 +142,14 @@ exports.joinTables = onCall({ region: REGION, maxInstances: 20 }, async request 
   if (ids.length < 2 || ids.length > 8) throw new HttpsError('invalid-argument', 'Select between 2 and 8 tables to join.');
   const refs = ids.map(id => branchRef(tenantId, branchId).collection('tables').doc(id));
   const groupId = newId();
+  const branch = branchRef(tenantId, branchId);
   await db.runTransaction(async transaction => {
     const snapshots = await transaction.getAll(...refs);
     if (snapshots.some(snap => !snap.exists)) throw new HttpsError('not-found', 'One or more tables were not found in this branch.');
     if (snapshots.some(snap => snap.get('tableGroupId'))) throw new HttpsError('failed-precondition', 'Separate existing joined tables before creating another group.');
+    const activeRefs = ids.map(id => branch.collection('activeTableSessions').doc(id));
+    const activeSnaps = await transaction.getAll(...activeRefs);
+    if (activeSnaps.some(snap => snap.exists && ['open', 'billing'].includes(snap.get('status')))) throw new HttpsError('failed-precondition', 'Close or settle each selected table session before joining tables.');
     const now = admin.firestore.FieldValue.serverTimestamp();
     refs.forEach(ref => transaction.update(ref, { tableGroupId: groupId, updatedAt: now, updatedBy: uid }));
   });
@@ -157,11 +161,16 @@ exports.separateTables = onCall({ region: REGION, maxInstances: 20 }, async requ
   const { tenantId, branchId } = request.data || {};
   await requireMembership(uid, tenantId, branchId, [ROLE.OWNER, ROLE.MANAGER]);
   const groupId = safeId(request.data?.groupId, 'Table group ID');
-  const tables = await branchRef(tenantId, branchId).collection('tables').where('tableGroupId', '==', groupId).get();
-  if (tables.empty) throw new HttpsError('not-found', 'Joined table group not found.');
-  const batch = db.batch();
-  tables.docs.forEach(doc => batch.update(doc.ref, { tableGroupId: admin.firestore.FieldValue.delete(), updatedAt: admin.firestore.FieldValue.serverTimestamp(), updatedBy: uid }));
-  await batch.commit();
+  const branch = branchRef(tenantId, branchId);
+  const groupActiveRef = branch.collection('activeTableSessions').doc(`g_${groupId}`);
+  await db.runTransaction(async transaction => {
+    const tables = await transaction.get(branch.collection('tables').where('tableGroupId', '==', groupId));
+    if (tables.empty) throw new HttpsError('not-found', 'Joined table group not found.');
+    const activeSnap = await transaction.get(groupActiveRef);
+    if (activeSnap.exists && ['open', 'billing'].includes(activeSnap.get('status'))) throw new HttpsError('failed-precondition', 'Close or settle the joined table session before separating these tables.');
+    const now = admin.firestore.FieldValue.serverTimestamp();
+    tables.docs.forEach(doc => transaction.update(doc.ref, { tableGroupId: admin.firestore.FieldValue.delete(), updatedAt: now, updatedBy: uid }));
+  });
   return { ok: true };
 });
 
@@ -285,8 +294,13 @@ async function resolveDiningSession(rawToken) {
   return { access, sessionRef, session: sessionSnap.data() };
 }
 
+function tableSessionKey(table) {
+  return table.tableGroupId ? `g_${safeId(table.tableGroupId, 'Table group ID')}` : safeId(table.id, 'Table ID');
+}
+
 async function reserveActiveTableSession(transaction, branch, table) {
-  const activeRef = branch.collection('activeTableSessions').doc(table.id);
+  const activeSessionKey = tableSessionKey(table);
+  const activeRef = branch.collection('activeTableSessions').doc(activeSessionKey);
   const activeSnap = await transaction.get(activeRef);
   if (activeSnap.exists && activeSnap.get('tableSessionId')) {
     const tableSessionId = safeId(activeSnap.get('tableSessionId'), 'Table session ID');
@@ -295,14 +309,14 @@ async function reserveActiveTableSession(transaction, branch, table) {
     if (sessionSnap.exists && sessionSnap.get('status') === 'billing') throw new HttpsError('failed-precondition', 'This table is settling its bill. Ask staff for help before adding another order.');
     if (sessionSnap.exists && sessionSnap.get('status') === 'open') return { id: tableSessionId, ref: sessionRef, activeRef, isNew: false, data: sessionSnap.data() };
   }
-  return { id: newId(), ref: null, activeRef, isNew: true, data: { tableId: table.id, tableLabel: table.label, status: 'open', orderCount: 0, totalOrderPesewas: 0 } };
+  return { id: newId(), ref: null, activeRef, isNew: true, data: { tableId: table.id, tableLabel: table.label, activeSessionKey, tableGroupId: table.tableGroupId || '', status: 'open', orderCount: 0, totalOrderPesewas: 0 } };
 }
 
 function writeNewTableSession(transaction, branch, tableSession, uid = '', orderTotalPesewas = 0) {
   if (!tableSession.isNew) return;
   const now = admin.firestore.FieldValue.serverTimestamp();
   const sessionRef = branch.collection('tableSessions').doc(tableSession.id);
-  transaction.create(sessionRef, { tableId: tableSession.data.tableId, tableLabel: tableSession.data.tableLabel, status: 'open', orderCount: orderTotalPesewas ? 1 : 0, totalOrderPesewas: orderTotalPesewas, createdAt: now, updatedAt: now, ...(uid ? { createdBy: uid } : {}) });
+  transaction.create(sessionRef, { tableId: tableSession.data.tableId, tableLabel: tableSession.data.tableLabel, activeSessionKey: tableSession.data.activeSessionKey, tableGroupId: tableSession.data.tableGroupId || '', status: 'open', orderCount: orderTotalPesewas ? 1 : 0, totalOrderPesewas: orderTotalPesewas, createdAt: now, updatedAt: now, ...(uid ? { createdBy: uid } : {}) });
   transaction.set(tableSession.activeRef, { tableSessionId: tableSession.id, status: 'open', updatedAt: now });
 }
 
@@ -601,7 +615,7 @@ exports.createBillShares = onCall({ region: REGION, maxInstances: 20 }, async re
 exports.getTableSessionBill = onCall({ region: REGION, maxInstances: 30 }, async request => {
   const resolved = await resolveGuestTable(request.data?.tableToken);
   const branch = branchRef(resolved.token.tenantId, resolved.token.branchId);
-  const activeSnap = await branch.collection('activeTableSessions').doc(resolved.table.id).get();
+  const activeSnap = await branch.collection('activeTableSessions').doc(tableSessionKey(resolved.table)).get();
   if (!activeSnap.exists || !['open','billing'].includes(activeSnap.get('status'))) return { hasOpenSession: false, tableLabel: resolved.table.label, items: [], orders: [], totalPesewas: 0 };
   const tableSessionId = safeId(activeSnap.get('tableSessionId'), 'Table session ID');
   const sessionRef = branch.collection('tableSessions').doc(tableSessionId);
@@ -635,12 +649,12 @@ exports.createTableBillShares = onCall({ region: REGION, maxInstances: 20 }, asy
   const branch = branchRef(resolved.token.tenantId, resolved.token.branchId);
   let response;
   await db.runTransaction(async transaction => {
-    const activeRef = branch.collection('activeTableSessions').doc(resolved.table.id);
+    const activeRef = branch.collection('activeTableSessions').doc(tableSessionKey(resolved.table));
     const activeSnap = await transaction.get(activeRef);
     if (!activeSnap.exists || activeSnap.get('status') !== 'open' || activeSnap.get('tableSessionId') !== tableSessionId) throw new HttpsError('failed-precondition', 'This table session is no longer active. Refresh the table bill.');
     const sessionRef = branch.collection('tableSessions').doc(tableSessionId);
     const sessionSnap = await transaction.get(sessionRef);
-    if (!sessionSnap.exists || sessionSnap.get('status') !== 'open' || sessionSnap.get('tableId') !== resolved.table.id) throw new HttpsError('failed-precondition', 'This table session is already being settled.');
+    if (!sessionSnap.exists || sessionSnap.get('status') !== 'open' || (sessionSnap.get('activeSessionKey') || sessionSnap.get('tableId')) !== tableSessionKey(resolved.table)) throw new HttpsError('failed-precondition', 'This table session is already being settled.');
     const orderQuery = branch.collection('orders').where('tableSessionId', '==', tableSessionId).limit(100);
     const ordersSnap = await transaction.get(orderQuery);
     if (ordersSnap.size === 100) throw new HttpsError('resource-exhausted', 'This table session has reached the order limit for one bill. Ask staff to settle the table.');
@@ -708,8 +722,12 @@ exports.closeTableSession = onCall({ region: REGION, maxInstances: 20 }, async r
   await requireMembership(uid, tenantId, branchId, [ROLE.OWNER, ROLE.MANAGER, ROLE.CASHIER, ROLE.WAITER]);
   const tableId = safeId(request.data?.tableId, 'Table ID');
   const branch = branchRef(tenantId, branchId);
-  const activeRef = branch.collection('activeTableSessions').doc(tableId);
+  const tableRef = branch.collection('tables').doc(tableId);
   await db.runTransaction(async transaction => {
+    const tableSnap = await transaction.get(tableRef);
+    if (!tableSnap.exists) throw new HttpsError('not-found', 'Table not found in this branch.');
+    const table = { id: tableSnap.id, ...tableSnap.data() };
+    const activeRef = branch.collection('activeTableSessions').doc(tableSessionKey(table));
     const activeSnap = await transaction.get(activeRef);
     if (!activeSnap.exists || activeSnap.get('status') !== 'open') throw new HttpsError('not-found', 'This table has no open service session.');
     const tableSessionId = safeId(activeSnap.get('tableSessionId'), 'Table session ID');
@@ -903,7 +921,7 @@ exports.paystackWebhook = onRequest({ region: REGION, maxInstances: 10, secrets:
         const orderIds = (sessionSnap.get('billOrderIds') || []).map(id => safeId(id, 'Order ID'));
         const orderRefs = orderIds.map(id => ref.collection('orders').doc(id));
         const orderSnaps = orderRefs.length ? await transaction.getAll(...orderRefs) : [];
-        const activeRef = ref.collection('activeTableSessions').doc(safeId(sessionSnap.get('tableId'), 'Table ID'));
+        const activeRef = ref.collection('activeTableSessions').doc(safeId(sessionSnap.get('activeSessionKey') || sessionSnap.get('tableId'), 'Table session key'));
         if (billPaid) await transaction.get(activeRef);
         const now = admin.firestore.FieldValue.serverTimestamp();
         transaction.update(shareRef, { paymentStatus: 'succeeded', status: 'paid', paidAt: now, paystackTransactionId: String(event.data.id), updatedAt: now });
