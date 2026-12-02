@@ -88,6 +88,62 @@ exports.bootstrapRestaurant = onCall({ region: REGION, maxInstances: 10 }, async
   return { tenantId, branchId, tenantName: restaurantName, branchName, publicSlug };
 });
 
+const STAFF_INVITE_ROLES = new Set([ROLE.MANAGER, ROLE.CASHIER, ROLE.WAITER, ROLE.KITCHEN, ROLE.MENU_EDITOR]);
+
+exports.createStaffInvite = onCall({ region: REGION, maxInstances: 15 }, async request => {
+  const uid = requireUser(request);
+  const tenantId = safeId(request.data?.tenantId, 'Restaurant ID');
+  const branchId = safeId(request.data?.branchId, 'Branch ID');
+  await requireMembership(uid, tenantId, branchId, [ROLE.OWNER]);
+  const email = cleanText(request.data?.email, 'Staff email', 254).toLowerCase();
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) throw new HttpsError('invalid-argument', 'Enter a valid staff email address.');
+  const role = request.data?.role;
+  if (!STAFF_INVITE_ROLES.has(role)) throw new HttpsError('invalid-argument', 'Choose one of the staff roles.');
+  const token = crypto.randomBytes(32).toString('base64url');
+  const hash = crypto.createHash('sha256').update(token).digest('hex');
+  const expiresAt = admin.firestore.Timestamp.fromMillis(Date.now() + 7 * 24 * 60 * 60 * 1000);
+  await db.collection('staffInvites').doc(hash).create({
+    tenantId, branchId, email, role, expiresAt, status: 'pending', createdBy: uid, createdAt: admin.firestore.FieldValue.serverTimestamp(),
+  });
+  return { token, expiresAt: expiresAt.toDate().toISOString() };
+});
+
+exports.acceptStaffInvite = onCall({ region: REGION, maxInstances: 25 }, async request => {
+  const uid = requireUser(request);
+  const email = String(request.auth.token.email || '').trim().toLowerCase();
+  if (!email || request.auth.token.email_verified !== true) throw new HttpsError('failed-precondition', 'Verify your email before accepting this invitation.');
+  const token = request.data?.inviteToken;
+  if (typeof token !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(token)) throw new HttpsError('invalid-argument', 'This invitation link is invalid.');
+  const hash = crypto.createHash('sha256').update(token).digest('hex');
+  const inviteRef = db.collection('staffInvites').doc(hash);
+  return db.runTransaction(async transaction => {
+    const invite = await transaction.get(inviteRef);
+    if (!invite.exists) throw new HttpsError('not-found', 'This invitation was not found. Ask the restaurant owner for a new one.');
+    const details = invite.data();
+    if (details.email !== email) throw new HttpsError('permission-denied', 'Sign in with the email address that received this invitation.');
+    if (details.status === 'accepted' && details.acceptedBy === uid) return { ok: true };
+    if (details.status !== 'pending' || details.expiresAt.toMillis() <= Date.now() || !STAFF_INVITE_ROLES.has(details.role)) {
+      throw new HttpsError('failed-precondition', 'This invitation is no longer valid. Ask the restaurant owner for a new one.');
+    }
+    const branch = branchRef(details.tenantId, details.branchId);
+    const tenantRef = branch.parent.parent;
+    const membershipRef = tenantRef.collection('memberships').doc(uid);
+    const inviterRef = tenantRef.collection('memberships').doc(safeId(details.createdBy, 'Inviter ID'));
+    const [tenant, branchSnap, membership, inviter] = await transaction.getAll(tenantRef, branch, membershipRef, inviterRef);
+    if (!tenant.exists || tenant.get('status') !== 'active' || !branchSnap.exists || branchSnap.get('status') !== 'active' ||
+        !inviter.exists || inviter.get('active') !== true || inviter.get('role') !== ROLE.OWNER || !inviter.get('branchIds')?.includes(branch.id)) {
+      throw new HttpsError('failed-precondition', 'This invitation is no longer valid. Ask the restaurant owner for a new one.');
+    }
+    if (membership.exists) throw new HttpsError('already-exists', 'You already have a membership with this restaurant. Ask its owner to update your access.');
+    const now = admin.firestore.FieldValue.serverTimestamp();
+    const access = { active: true, role: details.role, branchIds: [branch.id], createdAt: now };
+    transaction.create(membershipRef, { ...access, uid, email, displayName: request.auth.token.name || '', createdBy: details.createdBy });
+    transaction.create(db.doc(`users/${uid}/memberships/${tenantRef.id}`), { ...access, tenantId: tenantRef.id, tenantName: tenant.get('name') });
+    transaction.update(inviteRef, { status: 'accepted', acceptedBy: uid, acceptedAt: now });
+    return { ok: true };
+  });
+});
+
 exports.createTable = onCall({ region: REGION, maxInstances: 20 }, async request => {
   const uid = requireUser(request);
   const { tenantId, branchId } = request.data || {};
