@@ -36,6 +36,18 @@ export async function signIn(email, password) {
   return runtime.authSdk.signInWithEmailAndPassword(runtime.auth, email.trim(), password);
 }
 
+export async function sendPasswordReset(email) {
+  const runtime = await firebaseRuntime();
+  return runtime.authSdk.sendPasswordResetEmail(runtime.auth, email.trim());
+}
+
+export async function refreshVerification(user) {
+  await user.reload();
+  if (!user.emailVerified) return false;
+  await user.getIdToken(true);
+  return true;
+}
+
 export async function createAccount(email, password) {
   const runtime = await firebaseRuntime();
   const result = await runtime.authSdk.createUserWithEmailAndPassword(runtime.auth, email.trim(), password);
