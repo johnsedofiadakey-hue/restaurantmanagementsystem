@@ -52,3 +52,25 @@ dialog.guest-checkout::backdrop { background: transparent; }
 .guest-cart { bottom: max(14px, env(safe-area-inset-bottom)); }
 
 .staff-invite-share { margin-top: 16px; }
+
+.table-editor-fields { display:grid; grid-template-columns:minmax(0,1fr) minmax(0,2fr); gap:12px; }
+.table-presets { display:flex; flex-wrap:wrap; gap:8px; }
+.table-presets .secondary-button, .table-editor .menu-editor-actions button { min-height:44px; }
+.table-presets button[aria-pressed="true"] { border-color:#678550; background:#edf4e5; color:#234226; }
+.area-tabs .area-tab { min-height:40px; }
+.table-canvas-scroll { overflow-x:auto; }
+.table-canvas-scroll .floor-canvas { min-width:480px; }
+.table-editor input, .table-editor select { font-size:16px; }
+.table-canvas-scroll .floor-canvas-edit { touch-action:pan-x pan-y; }
+.floor-canvas-edit .canvas-table-wrap { touch-action:none; }
+@media (max-width:540px) {
+  .table-canvas-scroll .floor-canvas:not(.floor-canvas-edit) {
+    min-width:0; min-height:0; display:grid; grid-template-columns:repeat(auto-fit,minmax(76px,1fr));
+    gap:8px; padding:10px; background:#fbfcf9;
+  }
+  .floor-canvas:not(.floor-canvas-edit) .canvas-table-wrap {
+    position:relative; left:auto !important; top:auto !important; transform:none; touch-action:auto;
+  }
+  .floor-canvas:not(.floor-canvas-edit) .floor-grid-lines,
+  .floor-canvas:not(.floor-canvas-edit) .floor-entry-label { display:none; }
+}
