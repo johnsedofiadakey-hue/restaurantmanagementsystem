@@ -31,13 +31,15 @@ Cashier-recorded individual cash shares, guest controls for closing personal ses
 3. The Firebase Web App values in `public/firebase-config.js` are public. Keep Paystack and mNotify credentials in Cloud Functions secrets, never in this file.
 4. Install the Firebase CLI and authenticate it. `.firebaserc` selects `restaurantmanagementsyst` as the default project; verify the target with `firebase use` before deployment.
 5. Install the Functions packages with `npm --prefix functions install`.
-6. Add server secrets:
+6. Counter payment is available by default. To enable Mobile Money and SMS, add the corresponding server secrets:
 
    ```sh
    firebase functions:secrets:set PAYSTACK_SECRET_KEY
    firebase functions:secrets:set PAYSTACK_WEBHOOK_SECRET
    firebase functions:secrets:set MNOTIFY_API_KEY
    ```
+
+   Configure `KORA_PAYSTACK_ENABLED=true` in `functions/.env.restaurantmanagementsyst` when the Paystack functions and webhook are ready. Set `KORA_SMS_ENABLED=true` and `MNOTIFY_SENDER_ID` when mNotify is ready. Omit either flag to keep that integration disabled in guest checkout and on the server.
 
 7. Deploy the backend, rules, indexes, and site:
 
