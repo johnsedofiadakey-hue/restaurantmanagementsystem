@@ -1,4 +1,4 @@
-import { hasFirebaseConfig, observeAuth, signIn, createAccount, resendVerification, signOut, watchMemberships, watchBranch, command } from './firebase-client.js';
+import { hasFirebaseConfig, observeAuth, signIn, createAccount, resendVerification, sendPasswordReset, refreshVerification, signOut, watchMemberships, watchBranch, command } from './firebase-client.js';
 
 const icons = {
   grid: '<rect x="3" y="3" width="7" height="7" rx="1.4"/><rect x="14" y="3" width="7" height="7" rx="1.4"/><rect x="3" y="14" width="7" height="7" rx="1.4"/><rect x="14" y="14" width="7" height="7" rx="1.4"/>',
@@ -39,7 +39,7 @@ const dateAge = value => {
 };
 
 const state = {
-  phase: 'loading', page: 'overview', authMode: 'signin', user: null, memberships: [], activeMembership: null,
+  phase: 'loading', page: 'overview', authMode: 'signin', authEmail: '', authNotice: '', user: null, memberships: [], activeMembership: null,
   tenantId: null, branchId: null, branch: null, tables: [], orders: [], kitchenTickets: [],
   serviceRequests: [], menuItems: [], requestsLoaded: false, firebaseError: '', uiError: '', busy: false, soundEnabled: true,
   showNotifications: false, tableQr: null, floorEdit: false, selectedFloorTables: [], selectedTableId: '', unsubAuth: null, unsubMemberships: null, unsubBranch: null,
@@ -66,9 +66,38 @@ function renderSetup() {
 }
 function renderAuth() {
   const verify = state.phase === 'verify';
-  const title = verify ? 'Verify your email' : state.authMode === 'signup' ? 'Create your owner account' : 'Sign in to your restaurant';
-  const copy = verify ? `We sent a verification link to ${esc(state.user?.email || '')}. Verify it, then return here and sign in.` : state.authMode === 'signup' ? 'Set up the first owner account for your restaurant workspace.' : 'Access your branch, floor, orders, and kitchen screens.';
-  return `<main class="auth-shell"><div class="auth-brand"><div class="brand-mark">${icon('chef', 19)}</div><div><strong>kora<span>table</span></strong><small>RESTAURANT OPERATIONS</small></div></div><section class="auth-card"><span class="eyebrow">SECURE STAFF ACCESS</span><h1>${title}</h1><p class="auth-copy">${copy}</p>${state.uiError ? `<div class="auth-error">${esc(state.uiError)}</div>` : ''}${verify ? `<button class="primary-button auth-submit" data-action="resend-verification" ${state.busy ? 'disabled' : ''}>${state.busy ? 'Sending…' : 'Resend verification email'}</button><button class="text-action auth-switch" data-action="signout">Use another account</button>` : `<form data-form="auth" class="auth-form"><label>Email address<input type="email" name="email" autocomplete="email" required placeholder="you@restaurant.com" /></label><label>Password<input type="password" name="password" autocomplete="${state.authMode === 'signup' ? 'new-password' : 'current-password'}" minlength="8" required placeholder="At least 8 characters" /></label>${state.authMode === 'signup' ? '<label>Confirm password<input type="password" name="confirmPassword" autocomplete="new-password" minlength="8" required placeholder="Re-enter your password" /></label>' : ''}<button class="primary-button auth-submit" type="submit" ${state.busy ? 'disabled' : ''}>${state.busy ? 'Please wait…' : state.authMode === 'signup' ? 'Create account' : 'Sign in'} ${icon('arrow', 15)}</button></form><div class="auth-switch">${state.authMode === 'signup' ? 'Already have an account?' : 'Setting up a new restaurant?'} <button data-action="toggle-auth">${state.authMode === 'signup' ? 'Sign in' : 'Create owner account'}</button></div>`}</section><p class="auth-foot">Your restaurant data is isolated by tenant and branch membership.</p></main>`;
+  const signup = state.authMode === 'signup';
+  const reset = state.authMode === 'reset';
+  const disabled = state.busy ? 'disabled' : '';
+  const title = verify ? 'Verify your email' : reset ? 'Reset your password' : signup ? 'Create your owner account' : 'Sign in to your restaurant';
+  const copy = verify
+    ? `Verify ${esc(state.user?.email || '')} to continue. Send a new verification email if you need one.`
+    : reset ? 'Enter the email address you sign in with.'
+    : signup ? 'Set up the first owner account for your restaurant workspace.'
+    : 'Access your branch, floor, orders, and kitchen screens.';
+  const emailField = `<label>Email address<input type="email" name="email" autocomplete="email" required placeholder="you@restaurant.com" value="${esc(state.authEmail)}" /></label>`;
+  const passwordField = `<label>Password<input type="password" name="password" autocomplete="${signup ? 'new-password' : 'current-password'}" ${signup ? 'minlength="8"' : ''} required /></label>`;
+  const confirmPassword = signup ? '<label>Confirm password<input type="password" name="confirmPassword" autocomplete="new-password" minlength="8" required /></label>' : '';
+  const submitLabel = state.busy ? 'Please wait…' : reset ? 'Send reset link' : signup ? 'Create account' : 'Sign in';
+  const verificationActions = `
+    <button class="primary-button auth-submit" data-action="check-verification" ${disabled}>I’ve verified my email</button>
+    <div class="auth-switch"><button data-action="resend-verification" ${disabled}>Resend verification email</button></div>
+    <div class="auth-switch"><button data-action="signout" ${disabled}>Use another account</button></div>`;
+  const form = `
+    <form data-form="auth" class="auth-form">
+      ${emailField}${reset ? '' : passwordField + confirmPassword}
+      <button class="primary-button auth-submit" type="submit" ${disabled}>${submitLabel} ${icon('arrow', 15)}</button>
+    </form>
+    ${!reset && !signup ? '<div class="auth-switch"><button data-action="reset-auth">Forgot password?</button></div>' : ''}
+    <div class="auth-switch">${signup ? 'Already have an account?' : reset ? '' : 'Setting up a new restaurant?'}
+      <button data-action="toggle-auth">${reset ? 'Back to sign in' : signup ? 'Sign in' : 'Create owner account'}</button>
+    </div>`;
+  return `<main class="auth-shell"><div class="auth-brand"><div class="brand-mark">${icon('chef', 19)}</div><div><strong>kora<span>table</span></strong><small>RESTAURANT OPERATIONS</small></div></div>
+    <section class="auth-card"><span class="eyebrow">SECURE STAFF ACCESS</span><h1>${title}</h1><p class="auth-copy">${copy}</p>
+    ${state.uiError ? `<div class="auth-error" role="alert">${esc(state.uiError)}</div>` : ''}
+    ${state.authNotice ? `<p class="auth-copy" role="status">${esc(state.authNotice)}</p>` : ''}
+    ${verify ? verificationActions : form}</section>
+    <p class="auth-foot">Your restaurant data is isolated by tenant and branch membership.</p></main>`;
 }
 function renderOnboarding() {
   return `<main class="auth-shell"><div class="auth-brand"><div class="brand-mark">${icon('chef', 19)}</div><div><strong>kora<span>table</span></strong><small>RESTAURANT OPERATIONS</small></div></div><section class="auth-card"><span class="eyebrow">FIRST-TIME SETUP</span><h1>Create your restaurant workspace</h1><p class="auth-copy">This creates a real tenant, first branch, and owner membership in Firestore. No sample menu or sales records are added.</p>${state.uiError ? `<div class="auth-error">${esc(state.uiError)}</div>` : ''}<form data-form="onboarding" class="auth-form"><label>Restaurant or group name<input name="restaurantName" required maxlength="100" placeholder="e.g. Kora House" /></label><label>First branch name<input name="branchName" required maxlength="80" placeholder="e.g. Osu" /></label><label>Branch address <span class="optional-label">Optional</span><input name="address" maxlength="180" placeholder="Area, city" /></label><button class="primary-button auth-submit" type="submit" ${state.busy ? 'disabled' : ''}>${state.busy ? 'Creating workspace…' : 'Create workspace'} ${icon('arrow', 15)}</button></form><button class="text-action auth-switch" data-action="signout">${icon('logout', 14)} Sign out</button></section><p class="auth-foot">You’ll be the owner. Invite staff after setup.</p></main>`;
@@ -221,9 +250,43 @@ function requestTone(){
 async function handleAction(action,target){
   clearError();
   try{
-    if(action==='toggle-auth'){state.authMode=state.authMode==='signin'?'signup':'signin';render();return;}
-    if(action==='resend-verification'){state.busy=true;render();await resendVerification(state.user);state.busy=false;state.uiError='Verification email sent.';render();return;}
-    if(action==='signout'){await signOut();state.page='overview';return;}
+    if (action === 'toggle-auth' || action === 'reset-auth') {
+      if (state.busy) return;
+      state.authEmail = document.querySelector('[data-form="auth"] [name="email"]')?.value.trim() || state.authEmail;
+      state.authNotice = '';
+      state.authMode = action === 'reset-auth' ? 'reset' : state.authMode === 'signin' ? 'signup' : 'signin';
+      render();
+      return;
+    }
+    if (action === 'resend-verification') {
+      state.busy = true;
+      state.authNotice = '';
+      render();
+      await resendVerification(state.user);
+      state.busy = false;
+      state.authNotice = 'Verification email requested. Check your inbox and spam folder.';
+      render();
+      return;
+    }
+    if (action === 'check-verification') {
+      state.busy = true;
+      state.authNotice = '';
+      render();
+      if (await refreshVerification(state.user)) {
+        location.reload();
+        return;
+      }
+      state.busy = false;
+      setError('Email verification is still pending. Open the verification email first.');
+      return;
+    }
+    if (action === 'signout') {
+      state.authNotice = '';
+      state.authMode = 'signin';
+      await signOut();
+      state.page = 'overview';
+      return;
+    }
     if(action==='notifications'){state.showNotifications=!state.showNotifications;render();return;}
     if(action==='close-notifications'){state.showNotifications=false;render();return;}
     if(action==='close-table-qr'){state.tableQr=null;render();return;}
@@ -284,24 +347,52 @@ async function handleAction(action,target){
 
 app.addEventListener('submit',async event=>{
   const form=event.target.closest('form[data-form]');if(!form)return;
-  event.preventDefault();clearError();state.busy=true;render();
-  const data=Object.fromEntries(new FormData(form).entries());
+  event.preventDefault();
+  if (state.busy) return;
+  const data = Object.fromEntries(new FormData(form).entries());
+  clearError();
+  state.authNotice = '';
+  if (form.dataset.form === 'auth') state.authEmail = data.email.trim();
+  state.busy = true;
+  render();
   try{
     if(form.dataset.form==='pickup-settings'){
       await command('setPickupSettings',{tenantId:state.tenantId,branchId:state.branchId,settings:{asapEnabled:form.elements.namedItem('asapEnabled').checked,scheduledEnabled:form.elements.namedItem('scheduledEnabled').checked,openingTime:data.openingTime,closingTime:data.closingTime,slotMinutes:Number(data.slotMinutes),capacityPerSlot:Number(data.capacityPerSlot),leadMinutes:Number(data.leadMinutes),horizonDays:Number(data.horizonDays)}});
       toast('Pickup settings saved.');state.busy=false;render();return;
     }
     if(form.dataset.form==='auth'){
-      if(state.authMode==='signup'){
-        if(data.password!==data.confirmPassword)throw new Error('Passwords do not match.');
-        await createAccount(data.email,data.password);
-      }else await signIn(data.email,data.password);
+      if (state.authMode === 'reset') {
+        try {
+          await sendPasswordReset(state.authEmail);
+        } catch (error) {
+          if (error.code !== 'auth/user-not-found') throw error;
+        }
+        state.authMode = 'signin';
+        state.authNotice = 'If an account exists, check your inbox and spam folder for a reset link. Then sign in here with your new password.';
+      } else if (state.authMode === 'signup') {
+        if (data.password !== data.confirmPassword) throw new Error('Passwords do not match.');
+        await createAccount(state.authEmail, data.password);
+      } else {
+        await signIn(state.authEmail, data.password);
+      }
     }
     if(form.dataset.form==='onboarding'){
       await command('bootstrapRestaurant',{restaurantName:data.restaurantName,branchName:data.branchName,address:data.address||''});
       toast('Restaurant workspace created. Loading its live branch…');
     }
-  }catch(error){state.busy=false;state.uiError=error.message||'Unable to complete the request.';render();return;}
+  } catch (error) {
+    state.busy = false;
+    if (error.code === 'auth/email-already-in-use') {
+      state.authMode = 'reset';
+      state.uiError = 'This email already has an account. Send a reset link below.';
+    } else if (['auth/invalid-credential', 'auth/wrong-password', 'auth/user-not-found'].includes(error.code)) {
+      state.uiError = 'Email or password didn’t match. Try again or choose Forgot password.';
+    } else {
+      state.uiError = error.message || 'Unable to complete the request.';
+    }
+    render();
+    return;
+  }
   state.busy=false;render();
 });
 app.addEventListener('click',async event=>{
