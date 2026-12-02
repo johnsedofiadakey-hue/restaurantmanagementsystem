@@ -43,7 +43,7 @@ const state = {
   phase: 'loading', page: 'overview', authMode: 'signin', authEmail: '', authNotice: '', user: null, memberships: [], activeMembership: null,
   tenantId: null, branchId: null, branch: null, tables: [], orders: [], kitchenTickets: [],
   serviceRequests: [], menuItems: [], requestsLoaded: false, firebaseError: '', uiError: '', busy: false, soundEnabled: true,
-  showNotifications: false, staffInviteUrl: '', staffInviteDraft: {}, menuEditor: false, menuDraft: {}, tableQr: null, floorEdit: false, selectedFloorTables: [], selectedTableId: '', unsubAuth: null, unsubMemberships: null, unsubBranch: null,
+  showNotifications: false, staffInviteUrl: '', staffInviteDraft: {}, menuEditor: false, menuDraft: {}, tableQr: null, newTable: null, tableEditor: null, floorArea: '', floorEdit: false, selectedFloorTables: [], selectedTableId: '', unsubAuth: null, unsubMemberships: null, unsubBranch: null,
 };
 const navGroups = [
   { label: 'SERVICE', items: [['overview', 'Overview', 'grid'], ['floor', 'Floor & tables', 'floor'], ['orders', 'Orders', 'receipt'], ['kitchen', 'Kitchen display', 'chef'], ['pickup', 'Pickup orders', 'bag']] },
@@ -148,23 +148,122 @@ function tableTile(table) {
   const shape = ['round','square','rectangle'].includes(table.shape) ? table.shape : 'square';
   return `<button class="table-tile table-small shape-${shape} ${table.status === 'available' ? 'status-available' : table.status === 'request' ? 'status-request' : table.status === 'ready' ? 'status-ready' : 'status-occupied'}" data-table="${esc(table.id)}"><span class="tile-seats">${Number(table.seatCount || 0)} seats</span><span class="tile-number">${esc(table.label || '—')}</span></button>`;
 }
-function renderFloor() {
-  const actions = `<button class="secondary-button" data-action="toggle-floor-edit">${state.floorEdit?'Done editing':'Edit floor plan'}</button><button class="primary-button" data-action="add-table">${icon('plus',15)} Add table</button>`;
-  const selected = state.tables.filter(row=>state.selectedFloorTables.includes(row.id));
-  const groupIds = [...new Set(selected.map(row=>row.tableGroupId).filter(Boolean))];
-  const controls = state.floorEdit ? `<div class="floor-edit-tools"><span>${state.selectedFloorTables.length} selected · drag tables to arrange</span><button class="secondary-button" data-action="edit-floor-table" ${selected.length!==1?'disabled':''}>Edit selected</button><button class="secondary-button" data-action="join-floor-tables" ${selected.length<2?'disabled':''}>Join selected</button><button class="secondary-button" data-action="separate-floor-tables" ${groupIds.length!==1?'disabled':''}>Separate group</button></div>` : '';
-  const positioned = state.tables.map((row,index)=>{
-    const x=Number.isFinite(Number(row.position?.x))&&Number(row.position?.x)>0?Number(row.position.x):12+(index%5)*18;
-    const y=Number.isFinite(Number(row.position?.y))&&Number(row.position?.y)>0?Number(row.position.y):18+Math.floor(index/5)*24;
-    const selectedClass=state.selectedFloorTables.includes(row.id)?' floor-selected':'';
-    const groupClass=row.tableGroupId?' floor-joined':'';
-    return `<div class="canvas-table-wrap${selectedClass}${groupClass}" data-floor-drag="${esc(row.id)}" style="left:${Math.min(96,Math.max(4,x))}%;top:${Math.min(92,Math.max(8,y))}%">${tableTile(row)}${row.tableGroupId?'<span class="joined-badge">Joined</span>':''}<span class="table-caption">${esc(row.area||'')}</span></div>`;
-  }).join('');
-  const activeTable=state.tables.find(row=>row.id===state.selectedTableId);
-  const canCloseTable=['OWNER','MANAGER','CASHIER','WAITER'].includes(state.activeMembership?.role);
-  const tableActions=activeTable&&canCloseTable?`<div class="table-session-actions"><div><strong>${esc(activeTable.label)}</strong><small>Close this table session after the guests have paid and left.</small></div><button class="secondary-button" data-action="close-table-session" data-table-id="${esc(activeTable.id)}">Close table session</button></div>`:'';
-  return `${pageHeader('Floor & tables', 'Arrange the room, set table shapes and seats, and join tables for larger parties.', actions)}<div class="floor-toolbar"><div class="area-tabs">${[...new Set(state.tables.map(row=>row.area).filter(Boolean))].map((area,index)=>`<button class="area-tab ${index===0?'selected':''}" data-area="${esc(area)}">${esc(area)} <span>${state.tables.filter(row=>row.area===area).length}</span></button>`).join('') || '<span class="muted-label">No areas configured</span>'}</div><div class="floor-toolbar-right"><span class="live-label"><i></i>Firestore live</span><span class="toolbar-divider"></span><span class="sound-toggle">${icon('bell',14)} Waiter alert sound <button class="switch ${state.soundEnabled?'on':''}" data-action="toggle-sound"><i></i></button></span></div></div><div class="floor-workspace"><section class="panel floor-canvas-panel"><div class="floor-canvas-title"><div><h2>${esc(state.branch?.name || 'Dining area')}</h2><p>${state.floorEdit?'Drag to position · tap to select multiple':'Choose Edit floor plan to position, resize, and join tables.'}</p></div></div>${controls}${tableActions}${state.tables.length ? `<div class="floor-canvas ${state.floorEdit?'floor-canvas-edit':''}"><div class="floor-grid-lines"></div>${positioned}<span class="floor-entry-label">ENTRY</span></div>` : liveEmpty('Floor plan is empty', 'Create tables for this branch.', '<button class="primary-button" data-action="add-table">Create a table</button>')}</section><aside class="floor-side">${renderRequests()}</aside></div>`;
+const TABLE_PRESETS = [
+  { seats: 2, shape: 'round', label: '2 seats · Round' },
+  { seats: 4, shape: 'square', label: '4 seats · Square' },
+  { seats: 6, shape: 'rectangle', label: '6 seats · Rectangle' },
+];
+
+function tableAreas() {
+  return [...new Set(state.tables.map(table => table.area || 'Main room'))].sort();
 }
+
+function currentFloorArea() {
+  return state.floorArea || tableAreas()[0] || 'Main room';
+}
+
+function nextTableLabel() {
+  const labels = new Set(state.tables.map(table => String(table.label).trim().toLowerCase()));
+  if (state.newTable) labels.add(state.newTable.label.toLowerCase());
+  let number = 1;
+  while (labels.has(`table ${number}`) || labels.has(`t${number}`) || labels.has(String(number))) number++;
+  return `Table ${number}`;
+}
+
+function tablePosition(index) {
+  return { x: 12 + (index % 5) * 18, y: 14 + (Math.floor(index / 5) % 5) * 17 };
+}
+
+function nextTablePosition(area) {
+  const tables = state.tables.filter(table => (table.area || 'Main room') === area);
+  if (state.newTable?.area === area && !tables.some(table => table.id === state.newTable.id)) tables.push(state.newTable);
+  for (let i = 0; i < 25; i++) {
+    const candidate = tablePosition(i);
+    const used = tables.some((table, index) => {
+      const position = Number(table.position?.x) > 0 && Number(table.position?.y) > 0 ? table.position : tablePosition(index);
+      return Math.abs(position.x - candidate.x) < 12 && Math.abs(position.y - candidate.y) < 12;
+    });
+    if (!used) return candidate;
+  }
+  return tablePosition(tables.length);
+}
+
+function canManageTables() {
+  return ['OWNER', 'MANAGER'].includes(state.activeMembership?.role);
+}
+
+function renderTableEditor() {
+  if (!state.tableEditor) return '';
+  const { id, label, area, seatCount, shape } = state.tableEditor;
+  return `<section class="panel menu-editor table-editor" aria-labelledby="table-editor-title">
+    <h2 id="table-editor-title">${id ? 'Edit table' : 'Add table'}</h2>
+    ${state.uiError ? `<div class="auth-error" role="alert">${esc(state.uiError)}</div>` : ''}
+    <form class="auth-form" data-form="table-editor">
+      ${id ? '' : `<div class="table-presets" aria-label="Common table sizes">${TABLE_PRESETS.map(({seats,shape:kind,label:text},i) =>
+        `<button type="button" class="secondary-button" data-action="table-preset" data-preset="${i}" aria-pressed="${Number(seatCount) === seats && shape === kind}" ${state.busy ? 'disabled' : ''}>${esc(text)}</button>`).join('')}</div>`}
+      <label>Table name<input name="label" maxlength="24" value="${esc(label)}" required /></label>
+      <div class="table-editor-fields">
+        <label>Seats<input name="seatCount" type="number" inputmode="numeric" min="1" max="24" value="${esc(seatCount)}" required /></label>
+        <label>Shape<select name="shape">${[['round','Round'],['square','Square'],['rectangle','Rectangle']].map(([key,text]) =>
+          `<option value="${key}" ${key === shape ? 'selected' : ''}>${text}</option>`).join('')}</select></label>
+      </div>
+      <label>Dining area<input name="area" list="table-area-options" maxlength="60" value="${esc(area)}" required /></label>
+      <datalist id="table-area-options">${[...new Set(['Main room', ...tableAreas()])].map(value => `<option value="${esc(value)}"></option>`).join('')}</datalist>
+      <div class="menu-editor-actions">
+        <button class="primary-button" type="submit" ${state.busy ? 'disabled' : ''}>${state.busy ? 'Saving…' : id ? 'Save changes' : 'Add table'}</button>
+        <button class="secondary-button" type="button" data-action="cancel-table-editor" ${state.busy ? 'disabled' : ''}>Cancel</button>
+      </div>
+    </form>
+  </section>`;
+}
+
+function renderFloor() {
+  const canManage = canManageTables();
+  const area = currentFloorArea();
+  const areas = [...new Set([...tableAreas(), area])].sort();
+  const tables = state.tables.filter(row => (row.area || 'Main room') === area);
+  const actions = canManage ? `<button class="secondary-button" data-action="toggle-floor-edit">${state.floorEdit ? 'Done arranging' : 'Arrange tables'}</button><button class="primary-button" data-action="add-table">${icon('plus',15)} Add table</button>` : '';
+  const selected = tables.filter(row => state.selectedFloorTables.includes(row.id));
+  const groupIds = [...new Set(selected.map(row => row.tableGroupId).filter(Boolean))];
+  const canJoin = selected.length >= 2 && selected.length <= 8 && groupIds.length === 0;
+  const controls = state.floorEdit ? `<div class="floor-edit-tools">
+    <span>${selected.length ? `${selected.length} selected` : 'Drag to move, or tap tables to select.'}</span>
+    ${selected.length === 1 ? '<button class="secondary-button" data-action="edit-floor-table">Edit details</button>' : ''}
+    ${canJoin ? '<button class="secondary-button" data-action="join-floor-tables">Join tables</button>' : ''}
+    ${groupIds.length === 1 && selected.every(row => row.tableGroupId === groupIds[0]) ? '<button class="secondary-button" data-action="separate-floor-tables">Separate group</button>' : ''}
+  </div>` : '';
+  const positioned = tables.map((row,index) => {
+    const base = tablePosition(index);
+    const x = Number(row.position?.x) > 0 ? Number(row.position.x) : base.x;
+    const y = Number(row.position?.y) > 0 ? Number(row.position.y) : base.y;
+    const selectedClass = state.selectedFloorTables.includes(row.id) ? ' floor-selected' : '';
+    const groupClass = row.tableGroupId ? ' floor-joined' : '';
+    return `<div class="canvas-table-wrap${selectedClass}${groupClass}" data-floor-drag="${esc(row.id)}" style="left:${Math.min(96,Math.max(4,x))}%;top:${Math.min(92,Math.max(8,y))}%">${tableTile(row)}${row.tableGroupId ? '<span class="joined-badge">Joined</span>' : ''}</div>`;
+  }).join('');
+  const activeTable = !state.floorEdit && (tables.find(row => row.id === state.selectedTableId) ||
+    (state.newTable?.id === state.selectedTableId && state.newTable.area === area ? state.newTable : null));
+  const canClose = ['OWNER','MANAGER','CASHIER','WAITER'].includes(state.activeMembership?.role);
+  const tableActions = activeTable ? `<div class="table-session-actions"><div>
+    <strong>${esc(activeTable.label)}</strong><small>${Number(activeTable.seatCount)} seats · ${esc(activeTable.shape)}${activeTable.tableGroupId ? ' · Joined table' : ''}</small></div>
+    <div class="menu-editor-actions">
+      ${canManage ? `<button class="secondary-button" data-action="open-table-qr" data-table-id="${esc(activeTable.id)}">Guest QR / NFC</button>
+      <button class="secondary-button" data-action="edit-floor-table" data-table-id="${esc(activeTable.id)}">Edit details</button>` : ''}
+      ${canClose ? `<button class="secondary-button" data-action="close-table-session" data-table-id="${esc(activeTable.id)}">Close table session</button>` : ''}
+    </div>
+  </div>` : '';
+  return `${pageHeader('Floor & tables', 'Tap a table to see its details and actions.', actions)}
+    <div class="floor-toolbar"><div class="area-tabs" aria-label="Dining areas">${areas.map(name =>
+      `<button class="area-tab ${name===area ? 'selected' : ''}" data-area="${esc(name)}" aria-pressed="${name===area}">${esc(name)} <span>${state.tables.filter(row => (row.area || 'Main room') === name).length}</span></button>`).join('')}</div>
+      <div class="floor-toolbar-right"><span class="sound-toggle">${icon('bell',14)} Waiter alert sound <button class="switch ${state.soundEnabled ? 'on' : ''}" data-action="toggle-sound" aria-label="Waiter alert sound" aria-pressed="${state.soundEnabled}"><i></i></button></span></div>
+    </div>
+    ${renderTableEditor()}
+    <div class="floor-workspace"><section class="panel floor-canvas-panel"><div class="floor-canvas-title"><h2>${esc(area)}</h2></div>
+      ${controls}${tableActions}
+      ${tables.length ? `<div class="table-canvas-scroll"><div class="floor-canvas ${state.floorEdit ? 'floor-canvas-edit' : ''}"><div class="floor-grid-lines"></div>${positioned}<span class="floor-entry-label">ENTRY</span></div></div>` :
+        liveEmpty('No tables in this area', 'Tables you add will appear here.', canManage && !state.tableEditor ? '<button class="primary-button" data-action="add-table">Add first table</button>' : '')}
+    </section><aside class="floor-side">${renderRequests()}</aside></div>`;
+}
+
 function renderOrdersTable(rows) {
   return `<section class="panel recent-panel"><div class="panel-head"><div><h2>Orders</h2><p>Orders persisted in this branch.</p></div><button class="text-action" data-nav="orders">View all ${icon('arrow',14)}</button></div>${rows.length ? `<div class="table-wrap"><table class="orders-table"><thead><tr><th>ORDER</th><th>GUEST / TABLE</th><th>FULFILMENT</th><th>STATUS / PAYMENT</th><th class="align-right">TOTAL</th></tr></thead><tbody>${rows.map(order=>`<tr><td><strong class="order-id">${esc(order.orderNumber || order.id)}</strong><small>${dateTime(order.createdAt)}</small></td><td>${esc(order.guestName || 'Guest')}<small>${esc(order.tableLabel || '')}${order.source==='SESSION_ADD_ON'?' · Add-on':''}</small></td><td>${esc(order.fulfillmentType || 'DINE_IN')}</td><td>${statusPill(order.status,order.status)}<small>${esc(order.paymentStatus||'unpaid')}${order.billSplitMode?` · ${money(order.splitPaidPesewas||0)} paid of ${money(order.totalPesewas)}`:''}</small>${order.paymentMethod==='CASH'&&order.paymentStatus==='due'&&['OWNER','MANAGER','CASHIER'].includes(state.activeMembership?.role)?`<button class="text-action cash-received-action" data-cash-paid="${esc(order.id)}">Confirm cash received</button>`:''}</td><td class="align-right amount">${money(order.totalPesewas)}</td></tr>`).join('')}</tbody></table></div>`:liveEmpty('No orders received', 'Real guest and staff orders will appear here.')}</section>`;
 }
@@ -255,8 +354,16 @@ function render() {
   if(state.phase==='invite'){app.innerHTML=renderStaffInvite();return;}
   if(state.phase==='onboarding'){app.innerHTML=renderOnboarding();return;}
   if(state.phase==='no-membership'){app.innerHTML=`<main class="auth-shell"><section class="auth-card"><span class="eyebrow">ACCESS REQUIRED</span><h1>No restaurant workspace assigned</h1><p class="auth-copy">Your account is verified, but it has no active restaurant membership. Ask the restaurant owner to invite you, or sign in with the owner account.</p><button class="secondary-button" data-action="signout">${icon('logout',15)} Sign out</button></section></main>`;return;}
+  const focused = document.activeElement;
+  const fieldName = focused?.form?.matches('[data-form="table-editor"]') ? focused.name : '';
+  const selection = fieldName && typeof focused.selectionStart === 'number' ? [focused.selectionStart, focused.selectionEnd] : null;
   app.innerHTML=renderShell();
-  if(state.tableQr){app.insertAdjacentHTML('beforeend',`<div class="modal-backdrop"><section class="table-qr-modal"><button class="guest-close" data-action="close-table-qr">×</button><span class="eyebrow">TABLE ${esc(state.tableQr.label)}</span><h2>Guest QR and NFC link</h2><p>Print this QR code or copy the same secure link to program an NFC tag.</p><canvas id="table-qr-canvas"></canvas><div id="table-qr-error" class="muted-label"></div><small class="qr-link">${esc(state.tableQr.url)}</small><div class="page-actions"><button class="secondary-button" data-action="copy-table-link">Copy NFC link</button><button class="primary-button" data-action="print-table-qr">Print QR</button></div></section></div>`);drawTableQr();}
+  if (fieldName) {
+    const field = app.querySelector('[data-form="table-editor"]')?.elements.namedItem(fieldName);
+    field?.focus({ preventScroll: true });
+    if (field && selection) field.setSelectionRange(...selection);
+  }
+  if(state.tableQr){app.insertAdjacentHTML('beforeend',`<div class="modal-backdrop"><section class="table-qr-modal"><button class="guest-close" data-action="close-table-qr" aria-label="Close QR code">×</button><span class="eyebrow">${esc(state.tableQr.label)}</span><h2>Guest QR and NFC link</h2><p>Print this QR code or copy the same secure link to program an NFC tag.</p><canvas id="table-qr-canvas"></canvas><div id="table-qr-error" class="muted-label"></div><small class="qr-link">${esc(state.tableQr.url)}</small><div class="page-actions"><button class="secondary-button" data-action="copy-table-link">Copy NFC link</button><button class="primary-button" data-action="print-table-qr">Print QR</button></div></section></div>`);drawTableQr();}
 }
 async function drawTableQr(){
   const canvas=document.querySelector('#table-qr-canvas');if(!canvas||canvas.dataset.ready)return;
@@ -390,41 +497,63 @@ async function handleAction(action,target){
       popup.document.write(`<html><head><title>Table ${esc(state.tableQr.label)} QR</title><style>body{font:16px Arial,sans-serif;text-align:center;padding:30px;color:#10231e}img{width:260px;height:260px}small{word-break:break-all;color:#556}</style></head><body><h1>${esc(state.tableQr.label)}</h1><p>Scan to open the restaurant menu</p><img src="${canvas.toDataURL('image/png')}"/><p>Tap NFC or scan QR to order</p><small>${esc(state.tableQr.url)}</small><script>window.onload=()=>window.print()<\/script></body></html>`);popup.document.close();return;
     }
     if(action==='toggle-sound'){state.soundEnabled=!state.soundEnabled;render();return;}
-    if(action==='toggle-floor-edit'){state.floorEdit=!state.floorEdit;state.selectedFloorTables=[];render();return;}
+    if(action==='toggle-floor-edit'){if(!canManageTables())return;state.floorEdit=!state.floorEdit;state.selectedFloorTables=[];render();return;}
     if(action==='close-table-session'){
       const tableId=target.dataset.tableId;if(!tableId)return;
       if(!confirm('Close this table session? It can only close after all its orders are paid or cancelled.'))return;
       await command('closeTableSession',{tenantId:state.tenantId,branchId:state.branchId,tableId});state.selectedTableId='';toast('Table session closed. The table is ready for the next party.');return;
     }
-    if(action==='edit-floor-table'){
-      const table=state.tables.find(row=>row.id===state.selectedFloorTables[0]);if(!table)return;
-      const label=prompt('Table label',table.label||'');if(!label?.trim())return;
-      const seats=Number(prompt('Number of seats (1–24)',String(table.seatCount||2)));if(!Number.isInteger(seats)||seats<1||seats>24)return toast('Enter a seat count from 1 to 24.',true);
-      const shape=(prompt('Shape: round, square, or rectangle',table.shape||'round')||'').toLowerCase();if(!['round','square','rectangle'].includes(shape))return toast('Choose round, square, or rectangle.',true);
-      const area=prompt('Dining area',table.area||'Main room');if(!area?.trim())return;
-      await command('updateTableLayout',{tenantId:state.tenantId,branchId:state.branchId,tableId:table.id,label:label.trim(),seatCount:seats,shape,area:area.trim()});toast(`${label.trim()} updated.`);return;
+    if (['add-table', 'edit-floor-table', 'cancel-table-editor', 'table-preset'].includes(action)) {
+      if (!canManageTables() || state.busy) return;
+      if (action === 'cancel-table-editor') {
+        state.tableEditor = null;
+        render();
+        return;
+      }
+      if (action === 'table-preset') {
+        const preset = TABLE_PRESETS[Number(target.dataset.preset)];
+        if (!preset || !state.tableEditor) return;
+        state.tableEditor = { ...state.tableEditor, seatCount: preset.seats, shape: preset.shape };
+        render();
+        app.querySelector(`[data-preset="${target.dataset.preset}"]`)?.focus();
+        return;
+      }
+      if (action === 'edit-floor-table') {
+        const id = target.dataset.tableId || state.selectedFloorTables[0];
+        const table = state.tables.find(row => row.id === id) || (state.newTable?.id === id ? state.newTable : null);
+        if (!table) return;
+        state.tableEditor = { id, label: table.label, seatCount: table.seatCount || 2, shape: table.shape || 'round', area: table.area || 'Main room' };
+      } else {
+        state.tableEditor = { label: nextTableLabel(), seatCount: 2, shape: 'round', area: currentFloorArea() };
+      }
+      state.page = 'floor';
+      render();
+      app.querySelector('[data-form="table-editor"] [name="label"]')?.focus();
+      return;
+    }
+    if (action === 'open-table-qr') {
+      const tableId = target.dataset.tableId;
+      if (!canManageTables() || !tableId) return;
+      if (state.newTable?.id === tableId && state.newTable.url) {
+        state.tableQr = { label: state.newTable.label, url: state.newTable.url };
+      } else {
+        const result = await command('getTableGuestLink', { tenantId:state.tenantId, branchId:state.branchId, tableId });
+        state.tableQr = { label: result.label, url: `${location.origin}/?table=${encodeURIComponent(result.tableToken)}` };
+      }
+      render();
+      return;
     }
     if(action==='join-floor-tables'){
-      const result=await command('joinTables',{tenantId:state.tenantId,branchId:state.branchId,tableIds:state.selectedFloorTables});state.selectedFloorTables=[];toast(`Joined table group created (${result.groupId.slice(0,6)}).`);return;
+      await command('joinTables',{tenantId:state.tenantId,branchId:state.branchId,tableIds:state.selectedFloorTables});state.selectedFloorTables=[];toast('Tables joined.');return;
     }
     if(action==='separate-floor-tables'){
-      const groupId=state.tables.find(row=>state.selectedFloorTables.includes(row.id))?.tableGroupId;if(!groupId)return;
+      const groupId=state.tables.find(row=>state.selectedFloorTables.includes(row.id) && row.tableGroupId)?.tableGroupId;if(!groupId)return;
       await command('separateTables',{tenantId:state.tenantId,branchId:state.branchId,groupId});state.selectedFloorTables=[];toast('Tables separated.');return;
     }
     if(action==='publish-restaurant'){
       const published=target.dataset.published==='true';
       await command('publishRestaurant',{tenantId:state.tenantId,branchId:state.branchId,published});
       toast(published?'Guest menu is published.':'Guest menu is unpublished.');return;
-    }
-    if(action==='add-table'){
-      const label=prompt('Table label');if(!label?.trim())return;
-      const seatCount=Number(prompt('Number of seats','2'));if(!Number.isInteger(seatCount)||seatCount<1)return toast('Enter a valid seat count.',true);
-      const shape=prompt('Shape: round, square, or rectangle','round')||'round';
-      const area=prompt('Dining area','Main room')||'Main room';
-      const result=await command('createTable',{tenantId:state.tenantId,branchId:state.branchId,label:label.trim(),seatCount,shape,area,x:12+(state.tables.length%5)*18,y:18+Math.floor(state.tables.length/5)*24,guestBaseUrl:location.origin});
-      state.tableQr={label:label.trim(),url:result.guestUrl};render();
-      toast(`Table ${label.trim()} created.`);
-      return;
     }
     if (action === 'create-menu-item' || action === 'cancel-menu-item') {
       if (state.busy) return;
@@ -437,6 +566,15 @@ async function handleAction(action,target){
   }catch(error){state.busy=false;toast(error.message||'Action failed.',true);}
 }
 
+app.addEventListener('input', event => {
+  if (!state.tableEditor || !event.target.form?.matches('[data-form="table-editor"]')) return;
+  Object.assign(state.tableEditor, Object.fromEntries(new FormData(event.target.form)));
+  for (const button of app.querySelectorAll('[data-preset]')) {
+    const preset = TABLE_PRESETS[Number(button.dataset.preset)];
+    button.setAttribute('aria-pressed', String(Number(state.tableEditor.seatCount) === preset.seats && state.tableEditor.shape === preset.shape));
+  }
+});
+
 app.addEventListener('submit',async event=>{
   const form=event.target.closest('form[data-form]');if(!form)return;
   event.preventDefault();
@@ -445,11 +583,39 @@ app.addEventListener('submit',async event=>{
   clearError();
   state.authNotice = '';
   if (form.dataset.form === 'auth') state.authEmail = data.email.trim();
+  if (form.dataset.form === 'table-editor') state.tableEditor = { ...state.tableEditor, ...data };
   if (form.dataset.form === 'create-invite') { state.staffInviteDraft = data; state.staffInviteUrl = ''; }
   if (form.dataset.form === 'menu-item') state.menuDraft = { ...data, publish: data.publish || 'off' };
   state.busy = true;
   render();
   try{
+    if (form.dataset.form === 'table-editor') {
+      if (!canManageTables() || !state.tableEditor) throw new Error('You do not have permission to manage tables.');
+      const { id } = state.tableEditor;
+      const label = data.label.trim();
+      const area = data.area.trim();
+      const seatCount = Number(data.seatCount);
+      if (!label || !area || !Number.isInteger(seatCount) || seatCount < 1 || seatCount > 24) throw new Error('Enter a table name, dining area, and 1–24 seats.');
+      if (state.tables.some(row => row.id !== id && String(row.label).trim().toLowerCase() === label.toLowerCase())) throw new Error('That table name is already in use. Choose another name.');
+      const details = { tenantId: state.tenantId, branchId: state.branchId, label, area, seatCount, shape: data.shape };
+      if (id) {
+        const previous = state.tables.find(table => table.id === id) || state.newTable;
+        const position = (previous?.area || 'Main room') === area ? undefined : { ...nextTablePosition(area), rotation: previous?.position?.rotation || 0 };
+        await command('updateTableLayout', { ...details, tableId: id, ...(position ? { position } : {}) });
+        if (state.newTable?.id === id) Object.assign(state.newTable, { label, area, seatCount, shape: data.shape });
+        state.selectedTableId = id;
+      } else {
+        const position = nextTablePosition(area);
+        const result = await command('createTable', { ...details, ...position, guestBaseUrl: location.origin });
+        state.newTable = { id: result.tableId, label, area, seatCount, shape: data.shape, position, url: result.guestUrl };
+        state.selectedTableId = result.tableId;
+      }
+      state.floorArea = area;
+      state.floorEdit = false;
+      state.selectedFloorTables = [];
+      state.tableEditor = null;
+      toast(id ? 'Table details saved.' : `${label} added.`);
+    }
     if (form.dataset.form === 'create-invite') {
       const invite = await command('createStaffInvite', { tenantId: state.tenantId, branchId: state.branchId, email: data.email, role: data.role });
       state.staffInviteUrl = `${location.origin}/?invite=${encodeURIComponent(invite.token)}`;
@@ -523,10 +689,17 @@ app.addEventListener('click',async event=>{
   const menuToggle=event.target.closest('[data-menu-toggle]');if(menuToggle){const item=state.menuItems.find(row=>row.id===menuToggle.dataset.menuToggle);if(!item)return;try{await command('setMenuAvailability',{tenantId:state.tenantId,branchId:state.branchId,itemId:item.id,available:!item.available});toast(`${item.name} availability updated.`);}catch(error){toast(error.message||'Unable to update menu.',true);}return;}
   const menuPublish=event.target.closest('[data-menu-publish]');if(menuPublish){const item=state.menuItems.find(row=>row.id===menuPublish.dataset.menuPublish);if(!item)return;try{await command('publishMenuItem',{tenantId:state.tenantId,branchId:state.branchId,itemId:item.id,published:!item.published});toast(`${item.name} ${item.published?'removed from':'published to'} the guest menu.`);}catch(error){toast(error.message||'Unable to publish menu item.',true);}return;}
   const action=event.target.closest('[data-action]');if(action){await handleAction(action.dataset.action,action);return;}
-  const area=event.target.closest('[data-area]');if(area){document.querySelectorAll('.area-tab').forEach(row=>row.classList.remove('selected'));area.classList.add('selected');return;}
+  const area = event.target.closest('[data-area]');
+  if (area) {
+    state.floorArea = area.dataset.area;
+    state.selectedFloorTables = [];
+    state.selectedTableId = '';
+    render();
+    return;
+  }
   const floorTable=event.target.closest('[data-floor-drag]');if(floorTable&&state.floorEdit){if(floorTable.dataset.dragged){delete floorTable.dataset.dragged;return;}const id=floorTable.dataset.floorDrag;state.selectedFloorTables=state.selectedFloorTables.includes(id)?state.selectedFloorTables.filter(value=>value!==id):[...state.selectedFloorTables,id];render();return;}
   const cashPaid=event.target.closest('[data-cash-paid]');if(cashPaid){try{await command('recordCashPayment',{tenantId:state.tenantId,branchId:state.branchId,orderId:cashPaid.dataset.cashPaid});toast('Cash payment recorded.');}catch(error){toast(error.message||'Could not record cash payment.',true);}return;}
-  const table=event.target.closest('[data-table]');if(table){state.selectedTableId=table.dataset.table;render();return;}
+  const table=event.target.closest('[data-table]');if(table){state.selectedTableId=table.dataset.table; const row=state.tables.find(item=>item.id===state.selectedTableId); if(row)state.floorArea=row.area||'Main room'; state.page='floor';render();return;}
 });
 
 let floorDrag=null;
