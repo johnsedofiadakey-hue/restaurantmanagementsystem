@@ -6,12 +6,76 @@ const pickupSlug = new URLSearchParams(location.search).get('pickup') || '';
 const billToken = new URLSearchParams(location.search).get('bill') || '';
 const isPickup = Boolean(pickupSlug);
 const isBillShare = Boolean(billToken);
-const state = { menu: null, bill: null, session: null, cart: new Map(), category: 'All', checkoutDraft: {}, pendingCheckout: null, busy: false, order: null, requestBusy: false, error: '', timer: null, pickupMode: 'ASAP', pickupSlotId: '', splitOpen: false, splitMode: 'EQUAL', splitCount: 2, splitShares: null, tableBillOpen: false, tableBill: null, tableBillMode: 'EQUAL', tableBillPeople: 2, tableBillDraft: {}, copiedBillToken: '', gameOpen: false, game: null, gameTimer: null };
+const state = { menu: null, bill: null, session: null, cart: new Map(), category: 'All', extraItemId: '', animateMenu: true, menuChanged: false, checkoutDraft: {}, pendingCheckout: null, busy: false, order: null, requestBusy: false, error: '', timer: null, pickupMode: 'ASAP', pickupSlotId: '', splitOpen: false, splitMode: 'EQUAL', splitCount: 2, splitShares: null, tableBillOpen: false, tableBill: null, tableBillMode: 'EQUAL', tableBillPeople: 2, tableBillDraft: {}, copiedBillToken: '', gameOpen: false, game: null, gameTimer: null };
 const escape = value => String(value ?? '').replace(/[&<>"']/g, ch => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch]));
 const money = value => `GH₵ ${(Number(value || 0) / 100).toLocaleString('en-GH', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 const diningSessionStorageKey = `kora-dining-session:${token.slice(0, 16)}`;
-const cartRows = () => [...state.cart.entries()].map(([id, quantity]) => ({ item: state.menu?.menuItems.find(row => row.id === id), quantity })).filter(row => row.item);
-const total = () => cartRows().reduce((sum, row) => sum + row.item.pricePesewas * row.quantity, 0);
+const cartKey = (itemId, extraIds = []) => JSON.stringify([itemId, [...extraIds].sort()]);
+const cartRows = () => [...state.cart.entries()].flatMap(([key, quantity]) => {
+  const [itemId, extraIds] = JSON.parse(key);
+  const item = state.menu?.menuItems.find(row => row.id === itemId);
+  if (!item) return [];
+  const extras = extraIds.map(id => item.extras?.find(extra => extra.id === id));
+  if (extras.some(extra => !extra)) return [];
+  const unitPricePesewas = item.pricePesewas + extras.reduce((sum, extra) => sum + extra.pricePesewas, 0);
+  return [{ key, item, quantity, extraIds, extras, unitPricePesewas }];
+});
+const total = () => cartRows().reduce((sum, row) => sum + row.unitPricePesewas * row.quantity, 0);
+function changeCart(key, amount) {
+  if (state.pendingCheckout || state.busy) return;
+  if (amount > 0 && !state.cart.has(key) && state.cart.size >= 30) {
+    state.error = 'You can add up to 30 different selections to one order.';
+    return;
+  }
+  const quantity = Math.min(20, (state.cart.get(key) || 0) + amount);
+  if (quantity > 0) state.cart.set(key, quantity);
+  else state.cart.delete(key);
+}
+
+function renderFoodCard(item, index, animate, inCart) {
+  const key = cartKey(item.id);
+  const plainQuantity = state.cart.get(key) || 0;
+  const hasExtras = Boolean(item.extras?.length);
+  const palette = [...(item.category || item.name)].reduce((sum, value) => sum + value.codePointAt(0), 0) % 4;
+  return `<article class="guest-item menu-tone-${palette}${animate ? ' menu-enter' : ''}" style="--dish-delay:${Math.min(index, 7) * 36}ms">
+    ${item.imageUrl?.startsWith('https://') ? `<img src="${escape(item.imageUrl)}" alt="" loading="lazy" decoding="async" referrerpolicy="no-referrer" />` : `<div class="guest-item-placeholder" aria-hidden="true"><span>${escape(item.name.slice(0, 1))}</span></div>`}
+    <div class="guest-item-copy">
+      <span>${escape(item.category || 'Menu')}</span>
+      <h2>${escape(item.name)}</h2>
+      ${item.description ? `<p>${escape(item.description)}</p>` : ''}
+      <strong>${money(item.pricePesewas)}</strong>
+    </div>
+    <div class="guest-quantity">
+      ${hasExtras ? `${inCart ? `<span class="menu-count">${inCart} in cart</span>` : ''}
+        <button class="menu-customize" data-customize="${escape(item.id)}" aria-label="Customize ${escape(item.name)}">Customize</button>`
+        : `${plainQuantity ? `<button data-cart="minus" data-item="${escape(item.id)}" aria-label="Remove one ${escape(item.name)}">−</button><b>${plainQuantity}</b>` : ''}
+          <button data-cart="plus" data-item="${escape(item.id)}" aria-label="Add ${escape(item.name)}">+</button>`}
+    </div>
+  </article>`;
+}
+
+function renderExtras() {
+  const item = state.menu?.menuItems.find(row => row.id === state.extraItemId);
+  if (!item) return '';
+  return `<div class="guest-modal-backdrop"><dialog class="guest-checkout menu-extras-dialog" aria-labelledby="extras-title">
+    <button class="guest-close" type="button" data-guest="close-extras" aria-label="Close customization">×</button>
+    <h2 id="extras-title">${escape(item.name)}</h2>
+    <p class="extras-base">Base price ${money(item.pricePesewas)}</p>
+    <form data-guest-form="extras">
+      <fieldset><legend>Optional extras</legend>
+      ${(item.extras || []).map(extra => `<label class="guest-extra-option"><input type="checkbox" name="extraId" value="${escape(extra.id)}"><span>${escape(extra.name)}</span><strong>${extra.pricePesewas ? `+ ${money(extra.pricePesewas)}` : 'Free'}</strong></label>`).join('')}
+      </fieldset>
+      <button class="guest-button guest-submit" type="submit">Add to order · <span data-extras-total>${money(item.pricePesewas)}</span></button>
+    </form>
+  </dialog></div>`;
+}
+
+function closeExtras() {
+  const id = state.extraItemId;
+  state.extraItemId = '';
+  render();
+  [...app.querySelectorAll('[data-customize]')].find(button => button.dataset.customize === id)?.focus();
+}
 
 function render() {
   if (!hasFirebaseConfig()) {
@@ -26,12 +90,20 @@ function render() {
   if (isBillShare) { app.innerHTML = renderBillShare(); return; }
   const categories = ['All', ...new Set((state.menu?.menuItems || []).map(item => item.category).filter(Boolean))];
   const items = (state.menu?.menuItems || []).filter(item => state.category === 'All' || item.category === state.category);
-  app.innerHTML = `<main class="guest-page"><header class="guest-header"><div class="guest-brand">kora<span>table</span></div><span class="guest-table">${escape(isPickup ? 'Pickup order' : state.session ? `${state.session.guestName} · Table ${state.menu?.table.label||''}` : state.menu?.table.label ? `Table ${state.menu.table.label}` : 'Restaurant menu')}</span>${state.session&&!state.order?`<button class="guest-text-button" data-guest="switch-guest">Switch guest</button>`:''}</header><section class="guest-welcome"><span class="guest-eyebrow">${escape(state.menu?.branchName || 'Restaurant')}</span><h1>${escape(state.menu?.restaurantName || 'Menu')}</h1><p>${isPickup ? 'Choose your meal and pickup time. Your order goes straight to the kitchen.' : state.session ? `Ordering as ${escape(state.session.guestName)}. Add items to place another order under your name.` : 'Browse the menu and send your order straight to the restaurant team.'}</p></section>${state.error ? `<div class="guest-inline-error">${escape(state.error)}</div>` : ''}
+  if (!state.menu) {
+    app.innerHTML = '<main class="guest-page"><section class="guest-empty"><p role="status">Loading the menu…</p></section></main>';
+    return;
+  }
+  const counts = new Map();
+  for (const row of cartRows()) counts.set(row.item.id, (counts.get(row.item.id) || 0) + row.quantity);
+  const animate = state.animateMenu;
+  if (animate) state.animateMenu = false;
+  app.innerHTML = `<main class="guest-page lively-menu"><header class="guest-header"><div class="guest-brand">kora<span>table</span></div><span class="guest-table">${escape(isPickup ? 'Pickup order' : state.session ? `${state.session.guestName} · Table ${state.menu?.table.label||''}` : state.menu?.table.label ? `Table ${state.menu.table.label}` : 'Restaurant menu')}</span>${state.session&&!state.order?`<button class="guest-text-button" data-guest="switch-guest">Switch guest</button>`:''}</header><section class="guest-welcome menu-hero"><div class="menu-hero-art" aria-hidden="true"><i></i><i></i><i></i></div><div class="menu-hero-copy"><span class="guest-eyebrow">${escape(state.menu?.branchName || 'Restaurant')}</span><h1>${escape(state.menu?.restaurantName || 'Menu')}</h1><p>${isPickup ? 'Choose your meal and pickup time. Your order goes straight to the kitchen.' : state.session ? `Ordering as ${escape(state.session.guestName)}. Add items to place another order under your name.` : 'Browse the menu and send your order straight to the restaurant team.'}</p></div></section>${state.error ? `<div class="guest-inline-error">${escape(state.error)}</div>` : ''}
     ${state.order ? renderOrder() : `${!isPickup ? `<section class="guest-actions"><span>Need anything?</span><div>${[['WAITER','Call waiter'],['BILL','Request bill'],['WATER','Water'],['CUTLERY','Cutlery']].map(([type,label]) => `<button data-request="${type}" ${state.requestBusy?'disabled':''}>${label}</button>`).join('')}</div></section>` : ''}
-    ${state.session&&!state.order&&state.session.orders?.length?`<section class="guest-session-orders"><strong>Your orders at Table ${escape(state.session.tableLabel||'')}</strong>${state.session.orders.map(row=>`<div><span>${escape(row.orderNumber)} · ${escape(row.status||'placed').replaceAll('_',' ')}</span><b>${money(row.totalPesewas)}</b></div>`).join('')}</section>`:''}<nav class="guest-categories">${categories.map(category => `<button class="${state.category===category?'selected':''}" data-category="${escape(category)}">${escape(category)}</button>`).join('')}</nav>
-    <section class="guest-menu">${items.length ? items.map(item => `<article class="guest-item">${item.imageUrl ? `<img src="${escape(item.imageUrl)}" alt="${escape(item.name)}" loading="lazy" />` : `<div class="guest-item-placeholder">${escape(item.name.slice(0,1))}</div>`}<div class="guest-item-copy"><span>${escape(item.category || 'Menu')}</span><h2>${escape(item.name)}</h2>${item.description?`<p>${escape(item.description)}</p>`:''}<strong>${money(item.pricePesewas)}</strong></div><div class="guest-quantity">${state.cart.has(item.id)?`<button data-cart="minus" data-item="${escape(item.id)}" aria-label="Remove one">−</button><b>${state.cart.get(item.id)}</b>`:''}<button data-cart="plus" data-item="${escape(item.id)}" aria-label="Add ${escape(item.name)}">+</button></div></article>`).join('') : `<div class="guest-empty"><h2>Menu is being updated</h2><p>There are no published items in this category yet. Ask a team member for help.</p></div>`}</section>
+    ${state.session&&!state.order&&state.session.orders?.length?`<section class="guest-session-orders"><strong>Your orders at Table ${escape(state.session.tableLabel||'')}</strong>${state.session.orders.map(row=>`<div><span>${escape(row.orderNumber)} · ${escape(row.status||'placed').replaceAll('_',' ')}</span><b>${money(row.totalPesewas)}</b></div>`).join('')}</section>`:''}<nav class="guest-categories" aria-label="Menu categories">${categories.map(category => `<button class="${state.category===category?'selected':''}" data-category="${escape(category)}" aria-pressed="${state.category===category}">${escape(category)}</button>`).join('')}</nav>
+    <section class="guest-menu" aria-label="Menu items">${items.length ? items.map((item,index) => renderFoodCard(item,index,animate,counts.get(item.id) || 0)).join('') : '<div class="guest-empty"><h2>Menu is being updated</h2><p>There are no published items in this category yet.</p></div>'}</section>
     ${cartRows().length ? `<aside class="guest-cart"><div><strong>${cartRows().reduce((sum,row)=>sum+row.quantity,0)} items</strong><small>${money(total())}</small></div><button class="guest-button" data-guest="checkout">Review order</button></aside>` : ''}`}
-    <footer class="guest-footer">Powered by Kora Table · GH₵ · Ghana</footer></main>${state.checkoutOpen ? renderCheckout() : ''}${state.splitOpen ? renderSplitDialog() : ''}${state.tableBillOpen ? renderTableBillDialog() : ''}${state.gameOpen ? renderGame() : ''}`;
+    <footer class="guest-footer">Powered by Kora Table · GH₵ · Ghana</footer></main>${state.checkoutOpen ? renderCheckout() : ''}${renderExtras()}${state.splitOpen ? renderSplitDialog() : ''}${state.tableBillOpen ? renderTableBillDialog() : ''}${state.gameOpen ? renderGame() : ''}`;
   const checkout = app.querySelector('dialog.guest-checkout');
   if (checkout && !checkout.open) {
     if (typeof checkout.showModal === 'function') checkout.showModal();
@@ -50,7 +122,8 @@ function closeCheckout() {
 app.addEventListener('cancel', event => {
   if (!event.target.matches('dialog.guest-checkout')) return;
   event.preventDefault();
-  closeCheckout();
+  if (event.target.matches('.menu-extras-dialog')) closeExtras();
+  else closeCheckout();
 }, true);
 function renderCheckout() {
   const { momo = false, sms = false } = state.menu?.paymentOptions || {};
@@ -58,7 +131,7 @@ function renderCheckout() {
   const slots = state.menu?.pickup?.slots || [];
   const selected = slots[0];
   const schedule = isPickup ? `<fieldset><legend>Pickup time</legend>${state.menu?.pickup?.asapEnabled ? `<label class="guest-radio"><input type="radio" name="pickupMode" value="ASAP" ${state.pickupMode==='ASAP'?'checked':''}/> ASAP · next available${selected?` (${new Date(selected.startsAt).toLocaleTimeString('en-GH',{hour:'numeric',minute:'2-digit',timeZone:'Africa/Accra'})})`:''}</label>`:''}${state.menu?.pickup?.scheduledEnabled ? `<label class="guest-radio"><input type="radio" name="pickupMode" value="SCHEDULED" ${state.pickupMode==='SCHEDULED'?'checked':''}/> Schedule a pickup</label><select name="slotId" aria-label="Scheduled pickup time" ${state.pickupMode!=='SCHEDULED'?'disabled':''}>${slots.map(slot=>`<option value="${escape(slot.id)}" ${slot.id===(state.pickupSlotId||slots[0]?.id)?'selected':''}>${new Date(slot.startsAt).toLocaleString('en-GH',{weekday:'short',month:'short',day:'numeric',hour:'numeric',minute:'2-digit',timeZone:'Africa/Accra'})} · ${slot.remaining} left</option>`).join('')}</select>`:''}</fieldset>` : '';
-  return `<div class="guest-modal-backdrop"><dialog class="guest-checkout" aria-labelledby="checkout-title"><button class="guest-close" data-guest="close" aria-label="Close checkout">×</button><span class="guest-eyebrow">YOUR ORDER</span><h2 id="checkout-title">Review and send</h2><div class="guest-checkout-lines">${cartRows().map(row=>`<div><span>${row.quantity} × ${escape(row.item.name)}</span><strong>${money(row.quantity*row.item.pricePesewas)}</strong></div>`).join('')}</div><div class="guest-total"><span>Total</span><strong>${money(total())}</strong></div>${state.error?`<div class="guest-inline-error">${escape(state.error)}</div>`:''}<form data-guest-form="order">${schedule}<label>Your name<input name="guestName" autocomplete="name" required maxlength="80" value="${escape(draft.guestName ?? state.session?.guestName ?? '')}" ${state.session?'readonly':''} placeholder="Name for the order" /></label><label>Mobile number<input name="phone" type="tel" inputmode="tel" autocomplete="tel" required value="${escape(draft.phone ?? state.session?.phone ?? '')}" ${state.session?'readonly':''} placeholder="e.g. 024 000 0000" /></label><label>Email for Paystack receipt <span>Required for Mobile Money</span><input name="email" type="email" autocomplete="email" required value="${escape(draft.email ?? state.session?.email ?? '')}" placeholder="you@example.com" /></label><label>Note for the kitchen <span>Optional</span><textarea name="note" maxlength="400" placeholder="Allergies or preparation requests"></textarea></label><fieldset><legend>Payment</legend>${momo?'<label class="guest-radio"><input type="radio" name="paymentMethod" value="MOMO" checked /> Pay with Paystack Mobile Money</label>':''}<label class="guest-radio"><input type="radio" name="paymentMethod" value="CASH" ${momo?'':'checked'} /> Pay manually at the counter</label></fieldset>${momo&&!isPickup?'<p class="guest-legal">To split unpaid table orders together, choose pay manually. After everyone has ordered, open the table bill and create personal payment links.</p>':''}${momo?`<label>Mobile Money network<select name="provider"><option value="mtn">MTN Mobile Money</option><option value="vod">Telecel Cash</option><option value="atl">AirtelTigo Money</option></select></label>`:''}${sms?`<label class="guest-consent"><input type="checkbox" name="smsOptIn" /> I agree to receive SMS updates about this order. Message and data rates may apply.</label>`:''}<button class="guest-button guest-submit" type="submit" ${state.busy?'disabled':''}>${state.busy?'Sending order…':state.pendingCheckout?'Retry order':'Place order · '+money(total())}</button>${momo?'<p class="guest-legal">Paystack sends an approval prompt to your phone. The order reaches the kitchen after payment is verified.</p>':''}</form></dialog></div>`;
+  return `<div class="guest-modal-backdrop"><dialog class="guest-checkout" aria-labelledby="checkout-title"><button class="guest-close" data-guest="close" aria-label="Close checkout">×</button><span class="guest-eyebrow">YOUR ORDER</span><h2 id="checkout-title">Review and send</h2><div class="guest-checkout-lines">${cartRows().map(row=>`<div><span>${row.quantity} × ${escape(row.item.name)}${row.extras.length ? `<small>${escape(row.extras.map(extra => extra.name).join(', '))}</small>` : ''}</span><strong>${money(row.quantity * row.unitPricePesewas)}</strong><button type="button" class="review-remove" data-remove-cart="${escape(row.key)}" aria-label="Remove one ${escape(row.item.name)}" ${state.pendingCheckout || state.busy ? 'disabled' : ''}>−</button></div>`).join('')}</div><div class="guest-total"><span>Total</span><strong>${money(total())}</strong></div>${state.error?`<div class="guest-inline-error">${escape(state.error)}</div>`:''}${state.menuChanged ? '<button class="guest-button" type="button" data-guest="refresh-order-menu">Refresh menu and prices</button>' : ''}<form data-guest-form="order">${schedule}<label>Your name<input name="guestName" autocomplete="name" required maxlength="80" value="${escape(draft.guestName ?? state.session?.guestName ?? '')}" ${state.session?'readonly':''} placeholder="Name for the order" /></label><label>Mobile number<input name="phone" type="tel" inputmode="tel" autocomplete="tel" required value="${escape(draft.phone ?? state.session?.phone ?? '')}" ${state.session?'readonly':''} placeholder="e.g. 024 000 0000" /></label><label>Email for Paystack receipt <span>Required for Mobile Money</span><input name="email" type="email" autocomplete="email" required value="${escape(draft.email ?? state.session?.email ?? '')}" placeholder="you@example.com" /></label><label>Note for the kitchen <span>Optional</span><textarea name="note" maxlength="400" placeholder="Allergies or preparation requests"></textarea></label><fieldset><legend>Payment</legend>${momo?'<label class="guest-radio"><input type="radio" name="paymentMethod" value="MOMO" checked /> Pay with Paystack Mobile Money</label>':''}<label class="guest-radio"><input type="radio" name="paymentMethod" value="CASH" ${momo?'':'checked'} /> Pay manually at the counter</label></fieldset>${momo&&!isPickup?'<p class="guest-legal">To split unpaid table orders together, choose pay manually. After everyone has ordered, open the table bill and create personal payment links.</p>':''}${momo?`<label>Mobile Money network<select name="provider"><option value="mtn">MTN Mobile Money</option><option value="vod">Telecel Cash</option><option value="atl">AirtelTigo Money</option></select></label>`:''}${sms?`<label class="guest-consent"><input type="checkbox" name="smsOptIn" /> I agree to receive SMS updates about this order. Message and data rates may apply.</label>`:''}<button class="guest-button guest-submit" type="submit" ${state.busy || state.menuChanged ? 'disabled' : ''}>${state.busy?'Sending order…':state.pendingCheckout?'Retry order':'Place order · '+money(total())}</button>${momo?'<p class="guest-legal">Paystack sends an approval prompt to your phone. The order reaches the kitchen after payment is verified.</p>':''}</form></dialog></div>`;
 }
 function renderOrder() {
   const order = state.order;
@@ -94,7 +167,7 @@ function renderTableBillDialog() {
   const people=state.tableBillPeople;
   const val=name=>escape(state.tableBillDraft?.[name]||'');
   const participantFields=Array.from({length:people},(_,i)=>`<fieldset class="bill-person"><legend>Person ${i+1}</legend><label>Name<input name="guestName${i}" required maxlength="80" value="${val(`guestName${i}`)||escape(i===0?state.order?.guestName||'':'')}" placeholder="Name" /></label><label>Phone<input name="phone${i}" required type="tel" inputmode="tel" value="${val(`phone${i}`)||escape(i===0?state.order?.phone||'':'')}" placeholder="024 000 0000" /></label><label>Email<input name="email${i}" required type="email" value="${val(`email${i}`)||escape(i===0?state.order?.email||'':'')}" placeholder="Email for Paystack" /></label>${state.tableBillMode==='CUSTOM'?`<label>Share amount (GH₵)<input name="amount${i}" required type="number" min="0.01" step="0.01" value="${val(`amount${i}`)}" placeholder="0.00" /></label>`:''}</fieldset>`).join('');
-  const itemAssignments=state.tableBillMode==='ITEMS'?`<section class="table-bill-items"><h3>Assign each order line</h3><p>Every unpaid line must go to one person. Quantities on a line stay together.</p>${(bill.items||[]).map((item,index)=>`<label class="table-bill-item"><span><strong>${Number(item.quantity)} × ${escape(item.name)}</strong><small>${escape(item.guestName)} · ${escape(item.orderNumber)} · ${money(item.lineTotalPesewas)}</small></span><select name="owner${index}">${Array.from({length:people},(_,i)=>`<option value="${i}" ${String(state.tableBillDraft?.[`owner${index}`]||'0')===String(i)?'selected':''}>Person ${i+1}</option>`).join('')}</select></label>`).join('')}</section>`:'';
+  const itemAssignments=state.tableBillMode==='ITEMS'?`<section class="table-bill-items"><h3>Assign each order line</h3><p>Every unpaid line must go to one person. Quantities on a line stay together.</p>${(bill.items||[]).map((item,index)=>`<label class="table-bill-item"><span><strong>${Number(item.quantity)} × ${escape(item.name)}${item.modifierText ? ` · ${escape(item.modifierText)}` : ''}</strong><small>${escape(item.guestName)} · ${escape(item.orderNumber)} · ${money(item.lineTotalPesewas)}</small></span><select name="owner${index}">${Array.from({length:people},(_,i)=>`<option value="${i}" ${String(state.tableBillDraft?.[`owner${index}`]||'0')===String(i)?'selected':''}>Person ${i+1}</option>`).join('')}</select></label>`).join('')}</section>`:'';
   const orderRows=(bill.orders||[]).map(order=>`<div class="table-bill-order"><span>${escape(order.orderNumber)} · ${escape(order.guestName)}</span><strong>${money(order.totalPesewas)}</strong></div>`).join('');
   return `<div class="guest-modal-backdrop"><section class="guest-checkout"><button class="guest-close" data-guest="close-table-bill">×</button><span class="guest-eyebrow">TABLE SESSION BILL</span><h2>${escape(bill.tableLabel||'Table')} · ${money(bill.totalPesewas||0)} due</h2><p>Unpaid counter orders from everyone’s named session are combined here.</p>${orderRows?`<div class="table-bill-order-list">${orderRows}</div>`:''}${blocked?`<div class="guest-inline-error">Some table orders already have a payment in progress (${bill.blockedOrders.map(escape).join(', ')}). Complete or cancel those payments before splitting this bill.</div>`:''}${!bill.hasOpenSession?'<div class="guest-inline-error">There is no active table session with unpaid orders.</div>':''}${state.error?`<div class="guest-inline-error">${escape(state.error)}</div>`:''}${state.menu?.paymentOptions?.momo?`<form data-table-bill-form><label>Split style<select name="tableBillMode"><option value="EQUAL" ${state.tableBillMode==='EQUAL'?'selected':''}>Split equally</option><option value="CUSTOM" ${state.tableBillMode==='CUSTOM'?'selected':''}>Custom amounts</option><option value="ITEMS" ${state.tableBillMode==='ITEMS'?'selected':''}>Assign whole order lines</option></select></label><label>Number of people<select name="tableBillPeople">${Array.from({length:9},(_,i)=>i+2).map(n=>`<option value="${n}" ${n===people?'selected':''}>${n} people</option>`).join('')}</select></label>${participantFields}${itemAssignments}<button class="guest-button guest-submit" type="submit" ${state.busy||blocked||!bill.hasOpenSession||!(bill.totalPesewas>0)?'disabled':''}>${state.busy?'Preparing links…':'Create personal payment links'}</button><p class="guest-legal">Each person gets a private link and pays only their share by Ghana Mobile Money. Custom shares must total ${money(bill.totalPesewas||0)}. Item assignment gives each whole order line to one person.</p></form>`:'<p>Settle this bill with staff at the counter.</p>'}</section></div>`;
 }
@@ -103,7 +176,7 @@ function renderBillShare() {
   if (!bill) return '';
   const paid = bill.paymentStatus === 'succeeded';
   const { momo = false, sms = false } = bill.paymentOptions || {};
-  return `<main class="guest-page"><header class="guest-header"><div class="guest-brand">kora<span>table</span></div><span class="guest-table">Bill share</span></header><section class="guest-welcome"><span class="guest-eyebrow">${escape(bill.restaurantName||'Restaurant')}</span><h1>Pay your share</h1><p>Order ${escape(bill.orderNumber||'')}</p></section><section class="guest-order-status"><span class="guest-eyebrow">${paid?'PAYMENT COMPLETE':'YOUR SHARE'}</span><h2>${escape(bill.guestName)}</h2><div class="guest-order-total"><span>${paid?'Paid':'Amount due'}</span><strong>${money(bill.amountPesewas)}</strong></div>${bill.items?.length?`<div class="guest-checkout-lines">${bill.items.map(item=>`<div><span>${Number(item.quantity)} × ${escape(item.name)}</span><strong>${money(item.lineTotalPesewas)}</strong></div>`).join('')}</div>`:''}${paid?'<p>Your payment is confirmed. The restaurant has the payment update.</p>':!momo?'<p>Mobile Money is currently unavailable. Ask restaurant staff for help with this share.</p>':`<form data-bill-share-form><label>Mobile Money network<select name="provider"><option value="mtn">MTN Mobile Money</option><option value="vod">Telecel Cash</option><option value="atl">AirtelTigo Money</option></select></label>${sms?'<label class="guest-consent"><input type="checkbox" name="smsOptIn" /> Send me an SMS receipt for this payment.</label>':''}<button class="guest-button guest-submit" type="submit" ${state.busy?'disabled':''}>${state.busy?'Starting payment…':'Pay '+money(bill.amountPesewas)+' with MoMo'}</button><p class="guest-legal">An approval prompt will be sent to the phone number assigned to this share. Confirm the amount before approving.</p></form>`}${state.error?`<div class="guest-inline-error">${escape(state.error)}</div>`:''}${state.paymentPromptText?`<p>${escape(state.paymentPromptText)}</p>`:''}</section><footer class="guest-footer">Powered by Kora Table · Paystack Ghana</footer></main>`;
+  return `<main class="guest-page"><header class="guest-header"><div class="guest-brand">kora<span>table</span></div><span class="guest-table">Bill share</span></header><section class="guest-welcome"><span class="guest-eyebrow">${escape(bill.restaurantName||'Restaurant')}</span><h1>Pay your share</h1><p>Order ${escape(bill.orderNumber||'')}</p></section><section class="guest-order-status"><span class="guest-eyebrow">${paid?'PAYMENT COMPLETE':'YOUR SHARE'}</span><h2>${escape(bill.guestName)}</h2><div class="guest-order-total"><span>${paid?'Paid':'Amount due'}</span><strong>${money(bill.amountPesewas)}</strong></div>${bill.items?.length?`<div class="guest-checkout-lines">${bill.items.map(item=>`<div><span>${Number(item.quantity)} × ${escape(item.name)}${item.modifierText ? ` · ${escape(item.modifierText)}` : ''}</span><strong>${money(item.lineTotalPesewas)}</strong></div>`).join('')}</div>`:''}${paid?'<p>Your payment is confirmed. The restaurant has the payment update.</p>':!momo?'<p>Mobile Money is currently unavailable. Ask restaurant staff for help with this share.</p>':`<form data-bill-share-form><label>Mobile Money network<select name="provider"><option value="mtn">MTN Mobile Money</option><option value="vod">Telecel Cash</option><option value="atl">AirtelTigo Money</option></select></label>${sms?'<label class="guest-consent"><input type="checkbox" name="smsOptIn" /> Send me an SMS receipt for this payment.</label>':''}<button class="guest-button guest-submit" type="submit" ${state.busy?'disabled':''}>${state.busy?'Starting payment…':'Pay '+money(bill.amountPesewas)+' with MoMo'}</button><p class="guest-legal">An approval prompt will be sent to the phone number assigned to this share. Confirm the amount before approving.</p></form>`}${state.error?`<div class="guest-inline-error">${escape(state.error)}</div>`:''}${state.paymentPromptText?`<p>${escape(state.paymentPromptText)}</p>`:''}</section><footer class="guest-footer">Powered by Kora Table · Paystack Ghana</footer></main>`;
 }
 async function loadMenu() {
   if (isBillShare) {
@@ -138,6 +211,14 @@ async function checkStatus() {
   render();
 }
 app.addEventListener('submit', async event => {
+  const extrasForm = event.target.closest('[data-guest-form="extras"]');
+  if (extrasForm) {
+    event.preventDefault();
+    const item = state.menu?.menuItems.find(row => row.id === state.extraItemId);
+    if (item) changeCart(cartKey(item.id, new FormData(extrasForm).getAll('extraId')), 1);
+    closeExtras();
+    return;
+  }
   const tableBillForm = event.target.closest('[data-table-bill-form]');
   if (tableBillForm) {
     event.preventDefault();state.busy=true;state.error='';const data=Object.fromEntries(new FormData(tableBillForm).entries());render();
@@ -175,7 +256,7 @@ app.addEventListener('submit', async event => {
   const form = event.target.closest('[data-guest-form="order"]');
   if (!form) return;
   event.preventDefault();
-  if (state.busy) return;
+  if (state.busy || state.menuChanged) return;
   const data = Object.fromEntries(new FormData(form).entries());
   if (!state.pendingCheckout) state.checkoutDraft = data;
   state.busy = true;
@@ -183,7 +264,7 @@ app.addEventListener('submit', async event => {
   render();
   try {
     if (!state.pendingCheckout) {
-      const payload = { guestName: data.guestName, phone: data.phone, email: data.email, note: data.note, paymentMethod: data.paymentMethod, smsOptIn: data.smsOptIn === 'on', items: cartRows().map(row => ({ itemId: row.item.id, quantity: row.quantity })) };
+      const payload = { guestName: data.guestName, phone: data.phone, email: data.email, note: data.note, paymentMethod: data.paymentMethod, smsOptIn: data.smsOptIn === 'on', items: cartRows().map(row => ({ itemId: row.item.id, quantity: row.quantity, extraIds: row.extraIds, unitPricePesewas: row.unitPricePesewas })) };
       let guestSessionToken = state.session?.sessionToken || '';
       if (!isPickup && !guestSessionToken) {
         const joined = await command('joinDiningSession', { tableToken: token, guestName: data.guestName, phone: data.phone, email: data.email });
@@ -235,6 +316,7 @@ app.addEventListener('submit', async event => {
     if (['invalid-argument', 'permission-denied', 'not-found', 'failed-precondition'].includes(code)) {
       state.pendingCheckout = null;
     }
+    if (error.details?.reason === 'MENU_CHANGED') state.menuChanged = true;
     if (error.details?.reason === 'TABLE_SESSION_CLOSED') {
       state.session = null;
       localStorage.removeItem(diningSessionStorageKey);
@@ -246,6 +328,13 @@ app.addEventListener('submit', async event => {
   }
 });
 app.addEventListener('change', event => {
+  if (event.target.form?.matches('[data-guest-form="extras"]')) {
+    const item = state.menu?.menuItems.find(row => row.id === state.extraItemId);
+    const selected = new Set(new FormData(event.target.form).getAll('extraId'));
+    const result = app.querySelector('[data-extras-total]');
+    if (item && result) result.textContent = money(item.pricePesewas + item.extras.filter(extra => selected.has(extra.id)).reduce((sum, extra) => sum + extra.pricePesewas, 0));
+    return;
+  }
   if (event.target?.form?.matches('[data-table-bill-form]')) {
     state.tableBillDraft=Object.fromEntries(new FormData(event.target.form).entries());
     if(event.target.name==='tableBillMode')state.tableBillMode=event.target.value;
@@ -302,12 +391,57 @@ app.addEventListener('click', async event => {
     return;
   }
   const category = event.target.closest('[data-category]');
-  if (category) { state.category = category.dataset.category; render(); return; }
+  if (category) {
+    if (state.category === category.dataset.category) return;
+    state.category = category.dataset.category;
+    state.animateMenu = true;
+    render();
+    [...app.querySelectorAll('[data-category]')].find(button => button.dataset.category === state.category)?.focus({ preventScroll: true });
+    return;
+  }
+  const customize = event.target.closest('[data-customize]');
+  if (customize && !state.pendingCheckout) { state.extraItemId = customize.dataset.customize; render(); return; }
+  const remove = event.target.closest('[data-remove-cart]');
+  if (remove && !state.pendingCheckout) {
+    const form = app.querySelector('[data-guest-form="order"]');
+    if (form) state.checkoutDraft = Object.fromEntries(new FormData(form));
+    changeCart(remove.dataset.removeCart, -1);
+    if (!cartRows().length) state.checkoutOpen = false;
+    render();
+    return;
+  }
   const cart = event.target.closest('[data-cart]');
-  if (cart && !state.pendingCheckout) { const id=cart.dataset.item, current=state.cart.get(id)||0; if(cart.dataset.cart==='plus')state.cart.set(id,Math.min(20,current+1));else if(current<=1)state.cart.delete(id);else state.cart.set(id,current-1);render();return; }
+  if (cart && !state.pendingCheckout) {
+    changeCart(cartKey(cart.dataset.item), cart.dataset.cart === 'plus' ? 1 : -1);
+    render();
+    [...app.querySelectorAll('[data-cart]')].find(button => button.dataset.item === cart.dataset.item && button.dataset.cart === cart.dataset.cart)?.focus({ preventScroll: true });
+    return;
+  }
   const request = event.target.closest('[data-request]');
   if (request) { state.requestBusy=true; render(); try { await command('submitGuestServiceRequest',{tableToken:token,guestSessionToken:state.session?.sessionToken,requestType:request.dataset.request}); state.error='Your request was sent to the restaurant team.'; } catch(error){state.error=error.message||'Request could not be sent.';} state.requestBusy=false;render();return; }
   const action = event.target.closest('[data-guest]')?.dataset.guest;
+  if (action === 'refresh-order-menu') {
+    if (state.busy) return;
+    const form = app.querySelector('[data-guest-form="order"]');
+    if (form) state.checkoutDraft = Object.fromEntries(new FormData(form));
+    state.busy = true;
+    try {
+      await loadMenu();
+      const available = new Set(cartRows().map(row => row.key));
+      const removed = [...state.cart.keys()].filter(key => !available.has(key));
+      removed.forEach(key => state.cart.delete(key));
+      state.menuChanged = false;
+      state.checkoutOpen = Boolean(state.cart.size);
+      state.error = removed.length ? 'Unavailable selections were removed. Review your cart before ordering.' : 'Menu prices refreshed. Review the total before ordering.';
+    } catch {
+      state.error = 'Couldn’t refresh the menu. Please try again.';
+    } finally {
+      state.busy = false;
+      render();
+    }
+    return;
+  }
+  if (action === 'close-extras') { closeExtras(); return; }
   if(action==='play-game'){state.gameOpen=true;if(!state.game||state.game.completed)makePlateGame();else startGameTimer();render();return;}
   if(action==='open-table-bill'){
     state.busy=true;state.error='';state.tableBill=null;state.tableBillOpen=true;render();
