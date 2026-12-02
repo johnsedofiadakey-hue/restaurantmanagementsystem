@@ -354,22 +354,76 @@ exports.setPickupSettings = onCall({ region: REGION, maxInstances: 20 }, async r
   return { ok: true };
 });
 
+function menuDetails(data) {
+  const name = cleanText(data.name, 'Item name', 100);
+  const category = cleanText(data.category, 'Category', 60);
+  const stationId = cleanText(data.stationId || 'hot-kitchen', 'Kitchen station', 60);
+  if (stationId.includes('/')) throw new HttpsError('invalid-argument', 'Choose a valid kitchen station.');
+  const pricePesewas = Number(data.pricePesewas);
+  if (!Number.isSafeInteger(pricePesewas) || pricePesewas < 0 || pricePesewas > 10000000) throw new HttpsError('invalid-argument', 'Enter a valid price in pesewas.');
+  const description = data.description ? cleanText(data.description, 'Description', 300) : '';
+  let imageUrl = '';
+  if (data.imageUrl) {
+    try {
+      const url = new URL(cleanText(data.imageUrl, 'Photo URL', 1000));
+      if (url.protocol !== 'https:' || url.username || url.password) throw new Error('Invalid photo URL');
+      imageUrl = url.href;
+    } catch {
+      throw new HttpsError('invalid-argument', 'Enter a photo URL that starts with https://.');
+    }
+  }
+  const options = data.extras ?? [];
+  if (!Array.isArray(options) || options.length > 12) throw new HttpsError('invalid-argument', 'Add up to 12 extras per menu item.');
+  const ids = new Set();
+  const names = new Set();
+  const extras = options.map(option => {
+    const id = option?.id ? safeId(option.id, 'Extra ID') : newId();
+    const extraName = cleanText(option?.name, 'Extra name', 60);
+    const extraPrice = Number(option?.pricePesewas);
+    if (ids.has(id) || names.has(extraName.toLowerCase()) || !Number.isSafeInteger(extraPrice) || extraPrice < 0 || extraPrice > 10000000) {
+      throw new HttpsError('invalid-argument', 'Use a unique name and a valid price for each extra.');
+    }
+    ids.add(id);
+    names.add(extraName.toLowerCase());
+    return { id, name: extraName, pricePesewas: extraPrice, available: option.available !== false };
+  });
+  return { name, category, stationId, pricePesewas, description, imageUrl, extras };
+}
+
 exports.createMenuItem = onCall({ region: REGION, maxInstances: 20 }, async request => {
   const uid = requireUser(request);
   const { tenantId, branchId } = request.data || {};
+  const branch = branchRef(tenantId, branchId);
   await requireMembership(uid, tenantId, branchId, [ROLE.OWNER, ROLE.MANAGER, ROLE.MENU_EDITOR]);
-  const name = cleanText(request.data?.name, 'Item name', 100);
-  const category = cleanText(request.data?.category, 'Category', 60);
-  const stationId = cleanText(request.data?.stationId || 'hot-kitchen', 'Kitchen station', 60);
-  const pricePesewas = Number(request.data?.pricePesewas);
-  if (!Number.isSafeInteger(pricePesewas) || pricePesewas < 0) throw new HttpsError('invalid-argument', 'Price must be a non-negative integer amount in pesewas.');
   const itemId = newId();
-  await branchRef(tenantId, branchId).collection('menuItems').doc(itemId).create({
-    name, category, stationId, pricePesewas, currency: 'GHS', available: true, published: false,
-    modifierGroupIds: [], dietaryTags: [], imageUrl: '', createdAt: admin.firestore.FieldValue.serverTimestamp(), updatedAt: admin.firestore.FieldValue.serverTimestamp(), createdBy: uid,
+  await branch.collection('menuItems').doc(itemId).create({
+    ...menuDetails(request.data), currency: 'GHS', available: true, published: false,
+    modifierGroupIds: [], dietaryTags: [], createdAt: admin.firestore.FieldValue.serverTimestamp(), updatedAt: admin.firestore.FieldValue.serverTimestamp(), createdBy: uid,
   });
   return { itemId };
 });
+
+exports.updateMenuItem = onCall({ region: REGION, maxInstances: 20 }, async request => {
+  const uid = requireUser(request);
+  const { tenantId, branchId, itemId } = request.data || {};
+  const branch = branchRef(tenantId, branchId);
+  await requireMembership(uid, tenantId, branchId, [ROLE.OWNER, ROLE.MANAGER, ROLE.MENU_EDITOR]);
+  const ref = branch.collection('menuItems').doc(safeId(itemId, 'Menu item ID'));
+  const fields = menuDetails(request.data);
+  await db.runTransaction(async transaction => {
+    const current = await transaction.get(ref);
+    if (!current.exists) throw new HttpsError('not-found', 'Menu item not found.');
+    transaction.update(ref, { ...fields, updatedAt: admin.firestore.FieldValue.serverTimestamp(), updatedBy: uid });
+  });
+  return { itemId };
+});
+
+function publicMenuItem(doc) {
+  const data = doc.data();
+  const extras = Array.isArray(data.extras) ? data.extras.filter(extra => extra.available !== false)
+    .map(({ id, name, pricePesewas }) => ({ id, name, pricePesewas })) : [];
+  return { id: doc.id, name: data.name, description: data.description || '', category: data.category, pricePesewas: data.pricePesewas, imageUrl: data.imageUrl || '', dietaryTags: data.dietaryTags || [], extras };
+}
 
 async function resolveGuestTable(tableToken) {
   if (typeof tableToken !== 'string' || tableToken.length < 32 || tableToken.length > 100) throw new HttpsError('invalid-argument', 'The table QR/NFC code is invalid.');
@@ -391,10 +445,7 @@ async function resolveGuestTable(tableToken) {
 exports.getGuestMenu = onCall({ region: REGION, maxInstances: 30 }, async request => {
   const resolved = await resolveGuestTable(request.data?.tableToken);
   const menuSnap = await branchRef(resolved.token.tenantId, resolved.token.branchId).collection('menuItems').where('published', '==', true).where('available', '==', true).get();
-  const menuItems = menuSnap.docs.map(doc => {
-    const data = doc.data();
-    return { id: doc.id, name: data.name, description: data.description || '', category: data.category, pricePesewas: data.pricePesewas, imageUrl: data.imageUrl || '', dietaryTags: data.dietaryTags || [] };
-  });
+  const menuItems = menuSnap.docs.map(publicMenuItem);
   return { restaurantName: resolved.restaurant.name, branchName: resolved.branch.name, table: { id: resolved.table.id, label: resolved.table.label, seatCount: resolved.table.seatCount }, currency: 'GHS', paymentOptions: { momo: paystackEnabled(), sms: smsEnabled() }, menuItems };
 });
 
@@ -530,10 +581,7 @@ exports.getPickupMenu = onCall({ region: REGION, maxInstances: 30 }, async reque
     resolved.branchRef.collection('menuItems').where('published', '==', true).where('available', '==', true).get(),
     listPickupSlots(resolved),
   ]);
-  const menuItems = menuSnap.docs.map(doc => {
-    const data = doc.data();
-    return { id: doc.id, name: data.name, description: data.description || '', category: data.category, pricePesewas: data.pricePesewas, imageUrl: data.imageUrl || '', dietaryTags: data.dietaryTags || [] };
-  });
+  const menuItems = menuSnap.docs.map(publicMenuItem);
   return { restaurantName: resolved.profile.name, branchName: resolved.branch.name, currency: 'GHS', paymentOptions: { momo: paystackEnabled(), sms: smsEnabled() }, menuItems, pickup: { asapEnabled: resolved.branch.pickupSettings?.asapEnabled !== false, scheduledEnabled: resolved.branch.pickupSettings?.scheduledEnabled !== false, slots: slotData.slots } };
 });
 
@@ -567,6 +615,51 @@ async function orderTransaction(action) {
   }
 }
 
+async function priceOrderItems(menu, items) {
+  const requests = new Map();
+  for (const line of items) {
+    const itemId = safeId(line?.itemId, 'Menu item ID');
+    const quantity = Number(line?.quantity);
+    if (!Number.isInteger(quantity) || quantity < 1 || quantity > 20) throw new HttpsError('invalid-argument', 'Item quantity must be between 1 and 20.');
+    const ids = line.extraIds ?? [];
+    if (!Array.isArray(ids) || ids.length > 12) throw new HttpsError('invalid-argument', 'Choose valid extras for each item.');
+    const extraIds = ids.map(id => safeId(id, 'Extra ID')).sort();
+    if (new Set(extraIds).size !== extraIds.length) throw new HttpsError('invalid-argument', 'Each extra can be chosen once per item.');
+    const quote = line.unitPricePesewas;
+    if (quote !== undefined && (!Number.isSafeInteger(quote) || quote < 0)) throw new HttpsError('invalid-argument', 'The item price quote is invalid.');
+    const key = JSON.stringify([itemId, extraIds, quote]);
+    requests.set(key, { itemId, extraIds, quote, quantity: (requests.get(key)?.quantity || 0) + quantity });
+  }
+  const ids = [...new Set([...requests.values()].map(line => line.itemId))];
+  const docs = await Promise.all(ids.map(id => menu.doc(id).get()));
+  const lookup = new Map(docs.map(doc => [doc.id, doc]));
+  const lineItems = [...requests.values()].map(line => {
+    if (line.quantity > 20) throw new HttpsError('invalid-argument', 'Order up to 20 of each item with the same extras.');
+    const snap = lookup.get(line.itemId);
+    if (!snap.exists || snap.get('published') !== true || snap.get('available') !== true) throw new HttpsError('failed-precondition', 'An item is no longer available. Refresh the menu and try again.', { reason: 'MENU_CHANGED' });
+    const basePrice = snap.get('pricePesewas');
+    if (!Number.isSafeInteger(basePrice) || basePrice < 0) throw new HttpsError('failed-precondition', 'A menu item has an invalid price. Contact the restaurant.');
+    const configured = new Map((snap.get('extras') || []).map(extra => [extra.id, extra]));
+    const extras = line.extraIds.map(id => {
+      const extra = configured.get(id);
+      if (!extra || extra.available === false || !Number.isSafeInteger(extra.pricePesewas) || extra.pricePesewas < 0) {
+        throw new HttpsError('failed-precondition', 'An extra is no longer available. Refresh the menu and try again.', { reason: 'MENU_CHANGED' });
+      }
+      return { id: extra.id, name: extra.name, pricePesewas: extra.pricePesewas };
+    });
+    const unitPricePesewas = basePrice + extras.reduce((sum, extra) => sum + extra.pricePesewas, 0);
+    if (line.quote !== undefined && line.quote !== unitPricePesewas) throw new HttpsError('failed-precondition', 'An item price changed. Refresh the menu to review the new total.', { reason: 'MENU_CHANGED' });
+    return {
+      itemId: line.itemId, name: snap.get('name'), category: snap.get('category') || '', stationId: snap.get('stationId') || 'hot-kitchen',
+      quantity: line.quantity, unitPricePesewas, lineTotalPesewas: line.quantity * unitPricePesewas,
+      extras, modifierText: extras.map(extra => extra.name).join(', '),
+    };
+  });
+  const totalPesewas = lineItems.reduce((sum, line) => sum + line.lineTotalPesewas, 0);
+  if (!Number.isSafeInteger(totalPesewas) || totalPesewas < 1) throw new HttpsError('failed-precondition', 'Order total is invalid.');
+  return { lineItems, totalPesewas };
+}
+
 exports.submitPickupOrder = onCall({ region: REGION, maxInstances: 40 }, async request => {
   const guestName = cleanText(request.data?.guestName, 'Your name', 80);
   const phone = cleanText(request.data?.phone, 'Phone number', 20).replace(/[\s()-]/g, '');
@@ -594,25 +687,7 @@ exports.submitPickupOrder = onCall({ region: REGION, maxInstances: 40 }, async r
   const selectedSlot = slots.find(slot => slot.id === requestedSlotId);
   if (!selectedSlot) throw new HttpsError('failed-precondition', 'That pickup time is full or has passed. Choose another time.');
   const menuRef = resolved.branchRef.collection('menuItems');
-  const quantities = new Map();
-  for (const item of items) {
-    const id = safeId(item?.itemId, 'Menu item ID');
-    const qty = Number(item?.quantity);
-    if (!Number.isInteger(qty) || qty < 1 || qty > 20) throw new HttpsError('invalid-argument', 'Item quantity must be between 1 and 20.');
-    quantities.set(id, (quantities.get(id) || 0) + qty);
-  }
-  const itemSnaps = await Promise.all([...quantities.keys()].map(id => menuRef.doc(id).get()));
-  const lineItems = [];
-  let totalPesewas = 0;
-  for (const snap of itemSnaps) {
-    if (!snap.exists || snap.get('published') !== true || snap.get('available') !== true) throw new HttpsError('failed-precondition', 'One of the items is no longer available. Refresh the menu and try again.');
-    const quantity = quantities.get(snap.id);
-    const pricePesewas = snap.get('pricePesewas');
-    if (!Number.isSafeInteger(pricePesewas) || pricePesewas < 0) throw new HttpsError('failed-precondition', 'A menu item has an invalid price. Contact the restaurant.');
-    totalPesewas += quantity * pricePesewas;
-    lineItems.push({ itemId: snap.id, name: snap.get('name'), category: snap.get('category') || '', stationId: snap.get('stationId') || 'hot-kitchen', quantity, unitPricePesewas: pricePesewas, lineTotalPesewas: quantity * pricePesewas });
-  }
-  if (!Number.isSafeInteger(totalPesewas) || totalPesewas < 1) throw new HttpsError('failed-precondition', 'Order total is invalid.');
+  const { lineItems, totalPesewas } = await priceOrderItems(menuRef, items);
   const orderId = newId();
   const orderNumber = `PK-${Date.now().toString(36).toUpperCase()}-${crypto.randomBytes(2).toString('hex').toUpperCase()}`;
   const orderToken = crypto.randomBytes(32).toString('base64url');
@@ -673,25 +748,7 @@ exports.submitGuestOrder = onCall({ region: REGION, maxInstances: 40 }, async re
     if (paymentMethod === 'MOMO' && !email) throw new HttpsError('invalid-argument', 'A valid email address is required to start the Paystack Mobile Money payment.');
   }
   const menuRef = branchRef(resolved.token.tenantId, resolved.token.branchId).collection('menuItems');
-  const quantities = new Map();
-  for (const item of items) {
-    const id = safeId(item?.itemId, 'Menu item ID');
-    const qty = Number(item?.quantity);
-    if (!Number.isInteger(qty) || qty < 1 || qty > 20) throw new HttpsError('invalid-argument', 'Item quantity must be between 1 and 20.');
-    quantities.set(id, (quantities.get(id) || 0) + qty);
-  }
-  const itemSnaps = await Promise.all([...quantities.keys()].map(id => menuRef.doc(id).get()));
-  const lineItems = [];
-  let totalPesewas = 0;
-  for (const snap of itemSnaps) {
-    if (!snap.exists || snap.get('published') !== true || snap.get('available') !== true) throw new HttpsError('failed-precondition', 'One of the items is no longer available. Refresh the menu and try again.');
-    const quantity = quantities.get(snap.id);
-    const pricePesewas = snap.get('pricePesewas');
-    if (!Number.isSafeInteger(pricePesewas) || pricePesewas < 0) throw new HttpsError('failed-precondition', 'A menu item has an invalid price. Contact the restaurant.');
-    totalPesewas += quantity * pricePesewas;
-    lineItems.push({ itemId: snap.id, name: snap.get('name'), category: snap.get('category') || '', stationId: snap.get('stationId') || 'hot-kitchen', quantity, unitPricePesewas: pricePesewas, lineTotalPesewas: quantity * pricePesewas });
-  }
-  if (!Number.isSafeInteger(totalPesewas) || totalPesewas < 1) throw new HttpsError('failed-precondition', 'Order total is invalid.');
+  const { lineItems, totalPesewas } = await priceOrderItems(menuRef, items);
   const orderId = newId();
   const orderNumber = `KT-${Date.now().toString(36).toUpperCase()}-${crypto.randomBytes(2).toString('hex').toUpperCase()}`;
   const status = paymentMethod === 'CASH' ? 'placed' : 'pending_payment';
@@ -801,7 +858,7 @@ exports.getTableSessionBill = onCall({ region: REGION, maxInstances: 30 }, async
   const orders = ordersSnap.docs.filter(doc => doc.get('paymentStatus') === 'due' && doc.get('status') !== 'cancelled').map(doc => ({ id: doc.id, orderNumber: doc.get('orderNumber'), guestName: doc.get('guestName') || 'Guest', totalPesewas: Number(doc.get('totalPesewas') || 0), items: doc.get('items') || [] }));
   const blockedOrders = ordersSnap.docs.filter(doc => ['pending', 'split_pending', 'partially_paid'].includes(doc.get('paymentStatus'))).map(doc => doc.get('orderNumber') || doc.id);
   if (ordersSnap.size === 100) blockedOrders.push('Order limit reached; ask staff to settle this table bill');
-  const items = orders.flatMap(order => order.items.map((item,index) => ({ orderId: order.id, orderNumber: order.orderNumber, guestName: order.guestName, itemIndex: index, itemId: item.itemId, name: item.name, quantity: item.quantity, unitPricePesewas: item.unitPricePesewas, lineTotalPesewas: Number(item.lineTotalPesewas || Number(item.quantity || 0) * Number(item.unitPricePesewas || 0)) })));
+  const items = orders.flatMap(order => order.items.map((item,index) => ({ orderId: order.id, orderNumber: order.orderNumber, guestName: order.guestName, itemIndex: index, itemId: item.itemId, name: item.name, modifierText: item.modifierText || '', quantity: item.quantity, unitPricePesewas: item.unitPricePesewas, lineTotalPesewas: Number(item.lineTotalPesewas || Number(item.quantity || 0) * Number(item.unitPricePesewas || 0)) })));
   if (items.length > 300) blockedOrders.push('Item limit reached; ask staff to settle this table bill');
   return { hasOpenSession: true, tableSessionId, status: blockedOrders.length ? 'payment_pending' : sessionSnap.get('status'), tableLabel: sessionSnap.get('tableLabel') || resolved.table.label, orders: orders.map(({ items: _items, ...order }) => order), items, totalPesewas: orders.reduce((sum,order) => sum + order.totalPesewas, 0), blockedOrders };
 });
@@ -838,7 +895,7 @@ exports.createTableBillShares = onCall({ region: REGION, maxInstances: 20 }, asy
     if (unsettled.length) throw new HttpsError('failed-precondition', 'Finish or cancel orders with a payment already in progress before splitting the table bill.');
     const dueOrders = ordersSnap.docs.filter(doc => doc.get('paymentStatus') === 'due' && doc.get('status') !== 'cancelled').sort((a,b) => (a.get('createdAt')?.toMillis?.() || 0) - (b.get('createdAt')?.toMillis?.() || 0));
     if (!dueOrders.length) throw new HttpsError('failed-precondition', 'There are no unpaid counter orders in this table session to split.');
-    const billItems = dueOrders.flatMap(doc => (doc.get('items') || []).map((item,index) => ({ orderId: doc.id, orderNumber: doc.get('orderNumber'), guestName: doc.get('guestName') || 'Guest', itemIndex: index, itemId: item.itemId, name: item.name, quantity: Number(item.quantity || 0), unitPricePesewas: Number(item.unitPricePesewas || 0), lineTotalPesewas: Number(item.lineTotalPesewas || Number(item.quantity || 0) * Number(item.unitPricePesewas || 0)) })));
+    const billItems = dueOrders.flatMap(doc => (doc.get('items') || []).map((item,index) => ({ orderId: doc.id, orderNumber: doc.get('orderNumber'), guestName: doc.get('guestName') || 'Guest', itemIndex: index, itemId: item.itemId, name: item.name, modifierText: item.modifierText || '', quantity: Number(item.quantity || 0), unitPricePesewas: Number(item.unitPricePesewas || 0), lineTotalPesewas: Number(item.lineTotalPesewas || Number(item.quantity || 0) * Number(item.unitPricePesewas || 0)) })));
     if (billItems.length > 300) throw new HttpsError('resource-exhausted', 'This table session has too many order lines for one bill split. Ask staff to settle it.');
     const totalPesewas = dueOrders.reduce((sum,doc) => sum + Number(doc.get('totalPesewas') || 0), 0);
     if (!Number.isSafeInteger(totalPesewas) || totalPesewas < participants.length) throw new HttpsError('failed-precondition', 'The unpaid table bill is too small to split between that many people.');
