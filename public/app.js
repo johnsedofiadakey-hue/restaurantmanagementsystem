@@ -273,22 +273,45 @@ function renderKitchen() {
 }
 function renderPickup() {
   const pickups=state.orders.filter(row=>row.fulfillmentType==='PICKUP');
-  return `${pageHeader('Pickup orders','Guest pickup orders and handoff status.',`<span class="live-label"><i></i>Firestore live</span>`)}${pickups.length?`<section class="panel pickup-panel"><div class="table-wrap"><table class="orders-table"><thead><tr><th>ORDER</th><th>PICKUP TIME</th><th>CUSTOMER</th><th>ITEMS</th><th>PAYMENT</th><th>STATUS</th></tr></thead><tbody>${pickups.map(order=>`<tr><td><strong class="order-id">${esc(order.orderNumber||order.id)}</strong><small>${dateTime(order.createdAt)}</small></td><td>${order.pickupMode==='ASAP'?'ASAP':dateTime(order.pickupAt)}<small>${order.pickupMode==='SCHEDULED'?'Scheduled':'Next available'}</small></td><td>${esc(order.guestName||'Guest')}<small>${esc(order.phone||'')}</small></td><td>${(order.items||[]).map(line=>`${Number(line.quantity||1)}× ${esc(line.name)}`).join(', ')}</td><td>${statusPill(order.paymentStatus,order.paymentStatus||'unpaid')}</td><td>${statusPill(order.status,order.status)}</td></tr>`).join('')}</tbody></table></div></section>`:liveEmpty('No pickup orders yet','Share the restaurant pickup link after publishing the menu. Pickup orders will appear here and route to the kitchen.')}`;
+  return `${pageHeader('Pickup orders','Guest pickup orders and handoff status.',`<span class="live-label"><i></i>Firestore live</span>`)}${pickups.length?`<section class="panel pickup-panel"><div class="table-wrap"><table class="orders-table"><thead><tr><th>ORDER</th><th>PICKUP TIME</th><th>CUSTOMER</th><th>ITEMS</th><th>PAYMENT</th><th>STATUS</th></tr></thead><tbody>${pickups.map(order=>`<tr><td><strong class="order-id">${esc(order.orderNumber||order.id)}</strong><small>${dateTime(order.createdAt)}</small></td><td>${order.pickupMode==='ASAP'?'ASAP':dateTime(order.pickupAt)}<small>${order.pickupMode==='SCHEDULED'?'Scheduled':'Next available'}</small></td><td>${esc(order.guestName||'Guest')}<small>${esc(order.phone||'')}</small></td><td>${(order.items||[]).map(line=>`${Number(line.quantity||1)}× ${esc(line.name)}${line.modifierText ? ` (${esc(line.modifierText)})` : ''}`).join(', ')}</td><td>${statusPill(order.paymentStatus,order.paymentStatus||'unpaid')}</td><td>${statusPill(order.status,order.status)}</td></tr>`).join('')}</tbody></table></div></section>`:liveEmpty('No pickup orders yet','Share the restaurant pickup link after publishing the menu. Pickup orders will appear here and route to the kitchen.')}`;
+}
+function captureMenuDraft(form) {
+  const data = Object.fromEntries(new FormData(form));
+  const extras = (state.menuDraft.extras || []).map((extra,index) => ({
+    id: extra.id, name: data[`extraName${index}`] || '', price: data[`extraPrice${index}`] || '',
+    available: data[`extraAvailable${index}`] === 'on',
+  }));
+  const { name, price, category, stationId, description, imageUrl, publish } = data;
+  return { ...state.menuDraft, name, price, category, stationId, description, imageUrl, publish: publish || 'off', extras };
 }
 function renderMenuEditor() {
   if (!state.menuEditor) return '';
   const draft = state.menuDraft;
   const station = draft.stationId || 'hot-kitchen';
   const stations = [['hot-kitchen', 'Hot kitchen'], ['cold-kitchen', 'Cold kitchen'], ['bar', 'Bar'], ['dessert', 'Dessert']];
+  if (!stations.some(([id]) => id === station)) stations.push([station, station]);
+  const extras = draft.extras || [];
   const yes = draft.publish !== 'off';
   return `<section class="panel menu-editor" aria-labelledby="menu-editor-heading">
-    <h2 id="menu-editor-heading">Add menu item</h2>
+    <h2 id="menu-editor-heading">${draft.itemId ? 'Edit menu item' : 'Add menu item'}</h2>
     ${state.uiError ? `<div class="auth-error" role="alert">${esc(state.uiError)}</div>` : ''}
     <form class="auth-form" data-form="menu-item">
       <label>Item name<input name="name" maxlength="100" required value="${esc(draft.name || '')}" /></label>
       <label>Price (GH₵)<input name="price" type="number" min="0.01" step="0.01" inputmode="decimal" required value="${esc(draft.price || '')}" /></label>
       <label>Category<input name="category" maxlength="60" required value="${esc(draft.category || '')}" placeholder="e.g. Rice & mains" /></label>
       <label>Kitchen station<select name="stationId">${stations.map(([id, text]) => `<option value="${id}" ${station === id ? 'selected' : ''}>${text}</option>`).join('')}</select></label>
+      <label>Description<textarea name="description" maxlength="300" rows="2" placeholder="What comes with this dish?">${esc(draft.description || '')}</textarea></label>
+      <label>Photo URL<input name="imageUrl" type="url" maxlength="1000" value="${esc(draft.imageUrl || '')}" placeholder="https://…" /></label>
+      <fieldset class="menu-editor-extras">
+        <legend>Toppings and extras</legend>
+        ${extras.map((extra,index) => `<div class="menu-extra-row">
+          <label>Extra name<input name="extraName${index}" maxlength="60" value="${esc(extra.name || '')}" required placeholder="e.g. Extra egg" /></label>
+          <label>Price (GH₵)<input name="extraPrice${index}" type="number" min="0" step="0.01" inputmode="decimal" value="${esc(extra.price ?? '0.00')}" required /></label>
+          <label class="menu-editor-publish"><input name="extraAvailable${index}" type="checkbox" ${extra.available !== false ? 'checked' : ''} /> Available</label>
+          <button type="button" class="secondary-button" data-action="remove-menu-extra" data-index="${index}" aria-label="Remove extra ${index+1}" ${state.busy ? 'disabled' : ''}>Remove</button>
+        </div>`).join('')}
+        <button type="button" class="secondary-button" data-action="add-menu-extra" ${state.busy || extras.length >= 12 ? 'disabled' : ''}>+ Add extra</button>
+      </fieldset>
       <label class="menu-editor-publish"><input name="publish" type="checkbox" ${yes ? 'checked' : ''} /> Show on the guest menu once the restaurant is published</label>
       <div class="menu-editor-actions">
         <button class="primary-button" type="submit" ${state.busy ? 'disabled' : ''}>${state.busy ? 'Saving…' : 'Save item'}</button>
@@ -298,7 +321,7 @@ function renderMenuEditor() {
   </section>`;
 }
 function renderMenu() {
-  return `${pageHeader('Menu & availability','Live menu items for this branch.',`<button class="primary-button" data-action="create-menu-item">${icon('plus',15)} Add item</button>`)}${renderMenuEditor()}${state.menuItems.length?`<section class="panel menu-panel"><div class="table-wrap"><table class="orders-table"><thead><tr><th>ITEM</th><th>CATEGORY</th><th>PRICE</th><th>STATION</th><th>GUEST MENU</th><th>AVAILABILITY</th></tr></thead><tbody>${state.menuItems.map(item=>`<tr><td><strong>${esc(item.name)}</strong></td><td>${esc(item.category||'—')}</td><td class="amount">${money(item.pricePesewas)}</td><td>${esc(item.stationId||'—')}</td><td><button class="publish-item ${item.published?'published':''}" data-menu-publish="${esc(item.id)}">${item.published?'Published':'Publish'}</button></td><td><button class="switch ${item.available?'on':''}" data-menu-toggle="${esc(item.id)}"><i></i></button><span class="availability-text">${item.available?'Available':'Sold out'}</span></td></tr>`).join('')}</tbody></table></div></section>`:liveEmpty('No menu items yet','Add the restaurant’s real menu. Prices are stored and validated by the backend before an order is accepted.','<button class="primary-button" data-action="create-menu-item">Add first menu item</button>')}`;
+  return `${pageHeader('Menu & availability','Live menu items for this branch.',`<button class="primary-button" data-action="create-menu-item">${icon('plus',15)} Add item</button>`)}${renderMenuEditor()}${state.menuItems.length?`<section class="panel menu-panel"><div class="table-wrap"><table class="orders-table"><thead><tr><th>ITEM</th><th>CATEGORY</th><th>PRICE</th><th>STATION</th><th>GUEST MENU</th><th>AVAILABILITY</th></tr></thead><tbody>${state.menuItems.map(item=>`<tr><td><strong>${esc(item.name)}</strong>${item.extras?.length ? `<small>${item.extras.length} extras</small>` : ''}<br/><button class="text-action" data-action="edit-menu-item" data-item-id="${esc(item.id)}">Edit</button></td><td>${esc(item.category||'—')}</td><td class="amount">${money(item.pricePesewas)}</td><td>${esc(item.stationId||'—')}</td><td><button class="publish-item ${item.published?'published':''}" data-menu-publish="${esc(item.id)}">${item.published?'Published':'Publish'}</button></td><td><button class="switch ${item.available?'on':''}" data-menu-toggle="${esc(item.id)}"><i></i></button><span class="availability-text">${item.available?'Available':'Sold out'}</span></td></tr>`).join('')}</tbody></table></div></section>`:liveEmpty('No menu items yet','Add the restaurant’s real menu. Prices are stored and validated by the backend before an order is accepted.','<button class="primary-button" data-action="create-menu-item">Add first menu item</button>')}`;
 }
 function renderTeam() {
   const draft = state.staffInviteDraft;
@@ -355,11 +378,12 @@ function render() {
   if(state.phase==='onboarding'){app.innerHTML=renderOnboarding();return;}
   if(state.phase==='no-membership'){app.innerHTML=`<main class="auth-shell"><section class="auth-card"><span class="eyebrow">ACCESS REQUIRED</span><h1>No restaurant workspace assigned</h1><p class="auth-copy">Your account is verified, but it has no active restaurant membership. Ask the restaurant owner to invite you, or sign in with the owner account.</p><button class="secondary-button" data-action="signout">${icon('logout',15)} Sign out</button></section></main>`;return;}
   const focused = document.activeElement;
-  const fieldName = focused?.form?.matches('[data-form="table-editor"]') ? focused.name : '';
+  const fieldName = focused?.form?.matches('[data-form="table-editor"], [data-form="menu-item"]') ? focused.name : '';
+  const focusedForm = fieldName ? focused.form.dataset.form : '';
   const selection = fieldName && typeof focused.selectionStart === 'number' ? [focused.selectionStart, focused.selectionEnd] : null;
   app.innerHTML=renderShell();
   if (fieldName) {
-    const field = app.querySelector('[data-form="table-editor"]')?.elements.namedItem(fieldName);
+    const field = app.querySelector(`[data-form="${focusedForm}"]`)?.elements.namedItem(fieldName);
     field?.focus({ preventScroll: true });
     if (field && selection) field.setSelectionRange(...selection);
   }
@@ -555,10 +579,35 @@ async function handleAction(action,target){
       await command('publishRestaurant',{tenantId:state.tenantId,branchId:state.branchId,published});
       toast(published?'Guest menu is published.':'Guest menu is unpublished.');return;
     }
-    if (action === 'create-menu-item' || action === 'cancel-menu-item') {
+    if (['create-menu-item', 'edit-menu-item', 'cancel-menu-item', 'add-menu-extra', 'remove-menu-extra'].includes(action)) {
       if (state.busy) return;
-      state.menuEditor = action === 'create-menu-item';
+      if (action === 'add-menu-extra' || action === 'remove-menu-extra') {
+        const form = app.querySelector('[data-form="menu-item"]');
+        if (!form) return;
+        state.menuDraft = captureMenuDraft(form);
+        if (action === 'add-menu-extra') {
+          if (state.menuDraft.extras.length >= 12) return;
+          state.menuDraft.extras.push({ name: '', price: '0.00', available: true });
+        } else {
+          const index = Number(target.dataset.index);
+          if (!Number.isInteger(index) || index < 0 || index >= state.menuDraft.extras.length) return;
+          state.menuDraft.extras.splice(index, 1);
+        }
+        render();
+        if (action === 'add-menu-extra') app.querySelector(`[name="extraName${state.menuDraft.extras.length - 1}"]`)?.focus();
+        return;
+      }
+      state.menuEditor = action !== 'cancel-menu-item';
       state.menuDraft = {};
+      if (action === 'edit-menu-item') {
+        const item = state.menuItems.find(row => row.id === target.dataset.itemId);
+        if (!item) { state.menuEditor = false; return; }
+        state.menuDraft = {
+          itemId: item.id, name: item.name, category: item.category, stationId: item.stationId, price: (item.pricePesewas / 100).toFixed(2),
+          description: item.description, imageUrl: item.imageUrl, publish: item.published ? 'on' : 'off', wasPublished: Boolean(item.published),
+          extras: (item.extras || []).map(extra => ({ ...extra, price: (extra.pricePesewas / 100).toFixed(2) })),
+        };
+      }
       render();
       if (state.menuEditor) app.querySelector('[data-form="menu-item"] [name="name"]')?.focus();
       return;
@@ -567,6 +616,10 @@ async function handleAction(action,target){
 }
 
 app.addEventListener('input', event => {
+  if (event.target.form?.matches('[data-form="menu-item"]')) {
+    state.menuDraft = captureMenuDraft(event.target.form);
+    return;
+  }
   if (!state.tableEditor || !event.target.form?.matches('[data-form="table-editor"]')) return;
   Object.assign(state.tableEditor, Object.fromEntries(new FormData(event.target.form)));
   for (const button of app.querySelectorAll('[data-preset]')) {
@@ -585,7 +638,7 @@ app.addEventListener('submit',async event=>{
   if (form.dataset.form === 'auth') state.authEmail = data.email.trim();
   if (form.dataset.form === 'table-editor') state.tableEditor = { ...state.tableEditor, ...data };
   if (form.dataset.form === 'create-invite') { state.staffInviteDraft = data; state.staffInviteUrl = ''; }
-  if (form.dataset.form === 'menu-item') state.menuDraft = { ...data, publish: data.publish || 'off' };
+  if (form.dataset.form === 'menu-item') state.menuDraft = captureMenuDraft(form);
   state.busy = true;
   render();
   try{
@@ -626,16 +679,27 @@ app.addEventListener('submit',async event=>{
       return;
     }
     if (form.dataset.form === 'menu-item') {
-      const pricePesewas = Math.round(Number(data.price) * 100);
-      if (!Number.isSafeInteger(pricePesewas) || pricePesewas < 1) throw new Error('Enter a valid price.');
-      const { itemId } = await command('createMenuItem', { tenantId: state.tenantId, branchId: state.branchId, name: data.name.trim(), category: data.category.trim(), stationId: data.stationId, pricePesewas });
+      const draft = state.menuDraft;
+      const pricePesewas = Math.round(Number(draft.price) * 100);
+      if (!Number.isSafeInteger(pricePesewas) || pricePesewas < 1) throw new Error('Enter a valid item price.');
+      const extras = draft.extras.map(extra => {
+        const price = Math.round(Number(extra.price) * 100);
+        if (!extra.name.trim() || extra.price === '' || !Number.isSafeInteger(price) || price < 0) throw new Error('Give every extra a name and a valid price.');
+        return { ...(extra.id ? { id: extra.id } : {}), name: extra.name.trim(), pricePesewas: price, available: extra.available };
+      });
+      const payload = { tenantId: state.tenantId, branchId: state.branchId, name: draft.name.trim(), category: draft.category.trim(), stationId: draft.stationId, pricePesewas,
+        description: draft.description.trim(), imageUrl: draft.imageUrl.trim(), extras };
+      const { itemId } = draft.itemId
+        ? await command('updateMenuItem', { ...payload, itemId: draft.itemId })
+        : await command('createMenuItem', payload);
       state.menuEditor = false;
       state.menuDraft = {};
-      if (data.publish === 'on') {
+      const published = draft.publish === 'on';
+      if (Boolean(draft.wasPublished) !== published) {
         try {
-          await command('publishMenuItem', { tenantId: state.tenantId, branchId: state.branchId, itemId, published: true });
+          await command('publishMenuItem', { tenantId: state.tenantId, branchId: state.branchId, itemId, published });
         } catch {
-          toast('Item saved. Use Publish on its menu row to make it visible.', true);
+          toast('Item saved. Change its publication status on the menu row.', true);
           state.busy = false;
           render();
           return;
