@@ -6,7 +6,7 @@ const pickupSlug = new URLSearchParams(location.search).get('pickup') || '';
 const billToken = new URLSearchParams(location.search).get('bill') || '';
 const isPickup = Boolean(pickupSlug);
 const isBillShare = Boolean(billToken);
-const state = { menu: null, bill: null, session: null, cart: new Map(), category: 'All', busy: false, order: null, requestBusy: false, error: '', timer: null, pickupMode: 'ASAP', pickupSlotId: '', splitOpen: false, splitMode: 'EQUAL', splitCount: 2, splitShares: null, tableBillOpen: false, tableBill: null, tableBillMode: 'EQUAL', tableBillPeople: 2, tableBillDraft: {}, copiedBillToken: '', gameOpen: false, game: null, gameTimer: null };
+const state = { menu: null, bill: null, session: null, cart: new Map(), category: 'All', checkoutDraft: {}, pendingCheckout: null, busy: false, order: null, requestBusy: false, error: '', timer: null, pickupMode: 'ASAP', pickupSlotId: '', splitOpen: false, splitMode: 'EQUAL', splitCount: 2, splitShares: null, tableBillOpen: false, tableBill: null, tableBillMode: 'EQUAL', tableBillPeople: 2, tableBillDraft: {}, copiedBillToken: '', gameOpen: false, game: null, gameTimer: null };
 const escape = value => String(value ?? '').replace(/[&<>"']/g, ch => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch]));
 const money = value => `GH₵ ${(Number(value || 0) / 100).toLocaleString('en-GH', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 const diningSessionStorageKey = `kora-dining-session:${token.slice(0, 16)}`;
@@ -32,13 +32,33 @@ function render() {
     <section class="guest-menu">${items.length ? items.map(item => `<article class="guest-item">${item.imageUrl ? `<img src="${escape(item.imageUrl)}" alt="${escape(item.name)}" loading="lazy" />` : `<div class="guest-item-placeholder">${escape(item.name.slice(0,1))}</div>`}<div class="guest-item-copy"><span>${escape(item.category || 'Menu')}</span><h2>${escape(item.name)}</h2>${item.description?`<p>${escape(item.description)}</p>`:''}<strong>${money(item.pricePesewas)}</strong></div><div class="guest-quantity">${state.cart.has(item.id)?`<button data-cart="minus" data-item="${escape(item.id)}" aria-label="Remove one">−</button><b>${state.cart.get(item.id)}</b>`:''}<button data-cart="plus" data-item="${escape(item.id)}" aria-label="Add ${escape(item.name)}">+</button></div></article>`).join('') : `<div class="guest-empty"><h2>Menu is being updated</h2><p>There are no published items in this category yet. Ask a team member for help.</p></div>`}</section>
     ${cartRows().length ? `<aside class="guest-cart"><div><strong>${cartRows().reduce((sum,row)=>sum+row.quantity,0)} items</strong><small>${money(total())}</small></div><button class="guest-button" data-guest="checkout">Review order</button></aside>` : ''}`}
     <footer class="guest-footer">Powered by Kora Table · GH₵ · Ghana</footer></main>${state.checkoutOpen ? renderCheckout() : ''}${state.splitOpen ? renderSplitDialog() : ''}${state.tableBillOpen ? renderTableBillDialog() : ''}${state.gameOpen ? renderGame() : ''}`;
+  const checkout = app.querySelector('dialog.guest-checkout');
+  if (checkout && !checkout.open) {
+    if (typeof checkout.showModal === 'function') checkout.showModal();
+    else checkout.setAttribute('open', '');
+  }
 }
+function closeCheckout() {
+  if (state.busy) return;
+  const form = app.querySelector('[data-guest-form="order"]');
+  if (form) state.checkoutDraft = Object.fromEntries(new FormData(form).entries());
+  state.checkoutOpen = false;
+  state.error = '';
+  render();
+  app.querySelector('[data-guest="checkout"]')?.focus();
+}
+app.addEventListener('cancel', event => {
+  if (!event.target.matches('dialog.guest-checkout')) return;
+  event.preventDefault();
+  closeCheckout();
+}, true);
 function renderCheckout() {
   const { momo = false, sms = false } = state.menu?.paymentOptions || {};
+  const draft = state.checkoutDraft;
   const slots = state.menu?.pickup?.slots || [];
-  const selected = slots.find(slot => slot.id === state.pickupSlotId) || slots[0];
-  const schedule = isPickup ? `<fieldset><legend>Pickup time</legend>${state.menu?.pickup?.asapEnabled ? `<label class="guest-radio"><input type="radio" name="pickupMode" value="ASAP" ${state.pickupMode==='ASAP'?'checked':''}/> ASAP · next available${selected?` (${new Date(selected.startsAt).toLocaleTimeString('en-GH',{hour:'numeric',minute:'2-digit',timeZone:'Africa/Accra'})})`:''}</label>`:''}${state.menu?.pickup?.scheduledEnabled ? `<label class="guest-radio"><input type="radio" name="pickupMode" value="SCHEDULED" ${state.pickupMode==='SCHEDULED'?'checked':''}/> Schedule a pickup</label><select name="slotId" ${state.pickupMode!=='SCHEDULED'?'disabled':''}>${slots.map(slot=>`<option value="${escape(slot.id)}" ${slot.id===(state.pickupSlotId||slots[0]?.id)?'selected':''}>${new Date(slot.startsAt).toLocaleString('en-GH',{weekday:'short',month:'short',day:'numeric',hour:'numeric',minute:'2-digit',timeZone:'Africa/Accra'})} · ${slot.remaining} left</option>`).join('')}</select>`:''}</fieldset>` : '';
-  return `<div class="guest-modal-backdrop"><section class="guest-checkout"><button class="guest-close" data-guest="close">×</button><span class="guest-eyebrow">YOUR ORDER</span><h2>Review and send</h2><div class="guest-checkout-lines">${cartRows().map(row=>`<div><span>${row.quantity} × ${escape(row.item.name)}</span><strong>${money(row.quantity*row.item.pricePesewas)}</strong></div>`).join('')}</div><div class="guest-total"><span>Total</span><strong>${money(total())}</strong></div>${state.error?`<div class="guest-inline-error">${escape(state.error)}</div>`:''}<form data-guest-form="order">${schedule}<label>Your name<input name="guestName" autocomplete="name" required maxlength="80" value="${escape(state.session?.guestName||'')}" ${state.session?'readonly':''} placeholder="Name for the order" /></label><label>Mobile number<input name="phone" type="tel" inputmode="tel" autocomplete="tel" required value="${escape(state.session?.phone||'')}" ${state.session?'readonly':''} placeholder="e.g. 024 000 0000" /></label><label>Email for Paystack receipt <span>Required for Mobile Money</span><input name="email" type="email" autocomplete="email" required value="${escape(state.session?.email||'')}" placeholder="you@example.com" /></label><label>Note for the kitchen <span>Optional</span><textarea name="note" maxlength="400" placeholder="Allergies or preparation requests"></textarea></label><fieldset><legend>Payment</legend>${momo?'<label class="guest-radio"><input type="radio" name="paymentMethod" value="MOMO" checked /> Pay with Paystack Mobile Money</label>':''}<label class="guest-radio"><input type="radio" name="paymentMethod" value="CASH" ${momo?'':'checked'} /> Pay manually at the counter</label></fieldset>${momo&&!isPickup?'<p class="guest-legal">To split unpaid table orders together, choose pay manually. After everyone has ordered, open the table bill and create personal payment links.</p>':''}${momo?`<label>Mobile Money network<select name="provider"><option value="mtn">MTN Mobile Money</option><option value="vod">Telecel Cash</option><option value="atl">AirtelTigo Money</option></select></label>`:''}${sms?`<label class="guest-consent"><input type="checkbox" name="smsOptIn" /> I agree to receive SMS updates about this order. Message and data rates may apply.</label>`:''}<button class="guest-button guest-submit" type="submit" ${state.busy?'disabled':''}>${state.busy?'Sending order…':'Place order · '+money(total())}</button>${momo?'<p class="guest-legal">Paystack sends an approval prompt to your phone. The order reaches the kitchen after payment is verified.</p>':''}</form></section></div>`;
+  const selected = slots[0];
+  const schedule = isPickup ? `<fieldset><legend>Pickup time</legend>${state.menu?.pickup?.asapEnabled ? `<label class="guest-radio"><input type="radio" name="pickupMode" value="ASAP" ${state.pickupMode==='ASAP'?'checked':''}/> ASAP · next available${selected?` (${new Date(selected.startsAt).toLocaleTimeString('en-GH',{hour:'numeric',minute:'2-digit',timeZone:'Africa/Accra'})})`:''}</label>`:''}${state.menu?.pickup?.scheduledEnabled ? `<label class="guest-radio"><input type="radio" name="pickupMode" value="SCHEDULED" ${state.pickupMode==='SCHEDULED'?'checked':''}/> Schedule a pickup</label><select name="slotId" aria-label="Scheduled pickup time" ${state.pickupMode!=='SCHEDULED'?'disabled':''}>${slots.map(slot=>`<option value="${escape(slot.id)}" ${slot.id===(state.pickupSlotId||slots[0]?.id)?'selected':''}>${new Date(slot.startsAt).toLocaleString('en-GH',{weekday:'short',month:'short',day:'numeric',hour:'numeric',minute:'2-digit',timeZone:'Africa/Accra'})} · ${slot.remaining} left</option>`).join('')}</select>`:''}</fieldset>` : '';
+  return `<div class="guest-modal-backdrop"><dialog class="guest-checkout" aria-labelledby="checkout-title"><button class="guest-close" data-guest="close" aria-label="Close checkout">×</button><span class="guest-eyebrow">YOUR ORDER</span><h2 id="checkout-title">Review and send</h2><div class="guest-checkout-lines">${cartRows().map(row=>`<div><span>${row.quantity} × ${escape(row.item.name)}</span><strong>${money(row.quantity*row.item.pricePesewas)}</strong></div>`).join('')}</div><div class="guest-total"><span>Total</span><strong>${money(total())}</strong></div>${state.error?`<div class="guest-inline-error">${escape(state.error)}</div>`:''}<form data-guest-form="order">${schedule}<label>Your name<input name="guestName" autocomplete="name" required maxlength="80" value="${escape(draft.guestName ?? state.session?.guestName ?? '')}" ${state.session?'readonly':''} placeholder="Name for the order" /></label><label>Mobile number<input name="phone" type="tel" inputmode="tel" autocomplete="tel" required value="${escape(draft.phone ?? state.session?.phone ?? '')}" ${state.session?'readonly':''} placeholder="e.g. 024 000 0000" /></label><label>Email for Paystack receipt <span>Required for Mobile Money</span><input name="email" type="email" autocomplete="email" required value="${escape(draft.email ?? state.session?.email ?? '')}" placeholder="you@example.com" /></label><label>Note for the kitchen <span>Optional</span><textarea name="note" maxlength="400" placeholder="Allergies or preparation requests"></textarea></label><fieldset><legend>Payment</legend>${momo?'<label class="guest-radio"><input type="radio" name="paymentMethod" value="MOMO" checked /> Pay with Paystack Mobile Money</label>':''}<label class="guest-radio"><input type="radio" name="paymentMethod" value="CASH" ${momo?'':'checked'} /> Pay manually at the counter</label></fieldset>${momo&&!isPickup?'<p class="guest-legal">To split unpaid table orders together, choose pay manually. After everyone has ordered, open the table bill and create personal payment links.</p>':''}${momo?`<label>Mobile Money network<select name="provider"><option value="mtn">MTN Mobile Money</option><option value="vod">Telecel Cash</option><option value="atl">AirtelTigo Money</option></select></label>`:''}${sms?`<label class="guest-consent"><input type="checkbox" name="smsOptIn" /> I agree to receive SMS updates about this order. Message and data rates may apply.</label>`:''}<button class="guest-button guest-submit" type="submit" ${state.busy?'disabled':''}>${state.busy?'Sending order…':state.pendingCheckout?'Retry order':'Place order · '+money(total())}</button>${momo?'<p class="guest-legal">Paystack sends an approval prompt to your phone. The order reaches the kitchen after payment is verified.</p>':''}</form></dialog></div>`;
 }
 function renderOrder() {
   const order = state.order;
@@ -155,29 +175,75 @@ app.addEventListener('submit', async event => {
   const form = event.target.closest('[data-guest-form="order"]');
   if (!form) return;
   event.preventDefault();
-  state.busy = true; state.error = ''; render();
+  if (state.busy) return;
   const data = Object.fromEntries(new FormData(form).entries());
+  if (!state.pendingCheckout) state.checkoutDraft = data;
+  state.busy = true;
+  state.error = '';
+  render();
   try {
-    const payload = { guestName: data.guestName, phone: data.phone, email: data.email, note: data.note, paymentMethod: data.paymentMethod, smsOptIn: data.smsOptIn === 'on', items: cartRows().map(row=>({itemId:row.item.id,quantity:row.quantity})) };
-    let guestSessionToken = state.session?.sessionToken || '';
-    if (!isPickup && !guestSessionToken) {
-      const joined = await command('joinDiningSession', { tableToken: token, guestName: data.guestName, phone: data.phone, email: data.email });
-      guestSessionToken = joined.sessionToken;
-      state.session = { ...joined };
-      localStorage.setItem(diningSessionStorageKey, JSON.stringify({ sessionToken: guestSessionToken }));
+    if (!state.pendingCheckout) {
+      const payload = { guestName: data.guestName, phone: data.phone, email: data.email, note: data.note, paymentMethod: data.paymentMethod, smsOptIn: data.smsOptIn === 'on', items: cartRows().map(row => ({ itemId: row.item.id, quantity: row.quantity })) };
+      let guestSessionToken = state.session?.sessionToken || '';
+      if (!isPickup && !guestSessionToken) {
+        const joined = await command('joinDiningSession', { tableToken: token, guestName: data.guestName, phone: data.phone, email: data.email });
+        guestSessionToken = joined.sessionToken;
+        state.session = { ...joined };
+        localStorage.setItem(diningSessionStorageKey, JSON.stringify({ sessionToken: guestSessionToken }));
+      }
+      state.pendingCheckout = {
+        payload: {
+          ...payload,
+          checkoutId: crypto.randomUUID(),
+          ...(isPickup ? { slug: pickupSlug, mode: data.pickupMode || 'ASAP', slotId: data.slotId || state.pickupSlotId } : { tableToken: token, guestSessionToken }),
+        },
+        provider: data.provider,
+      };
     }
-    const created = isPickup ? await command('submitPickupOrder', { ...payload, slug: pickupSlug, mode: data.pickupMode || 'ASAP', slotId: data.slotId || state.pickupSlotId }) : await command('submitGuestOrder', { ...payload, tableToken: token, guestSessionToken });
+    const { payload, provider } = state.pendingCheckout;
+    const created = await command(isPickup ? 'submitPickupOrder' : 'submitGuestOrder', payload);
     state.order = { ...created, status: created.status, paymentStatus: created.paymentMethod === 'CASH' ? 'due' : 'pending' };
-    if (!isPickup && guestSessionToken) state.session = { ...await command('getDiningSession', { sessionToken: guestSessionToken }), sessionToken: guestSessionToken };
-    state.cart.clear(); state.checkoutOpen = false; state.busy = false; render();
+    state.pendingCheckout = null;
+    state.checkoutDraft = {};
+    state.cart.clear();
+    state.checkoutOpen = false;
+    state.busy = false;
+    render();
+    if (payload.guestSessionToken) {
+      command('getDiningSession', { sessionToken: payload.guestSessionToken }).then(session => {
+        if (state.session?.sessionToken !== payload.guestSessionToken) return;
+        state.session = { ...session, sessionToken: payload.guestSessionToken };
+        render();
+      }).catch(() => {});
+    }
     if (created.paymentMethod === 'MOMO') {
-      try { const payment = await command('initializePaystackMomo', isPickup ? { orderToken: created.orderToken, orderId: created.orderId, provider: data.provider } : { tableToken: token, orderId: created.orderId, provider: data.provider }); state.order.paymentPromptText = payment.message || ''; }
-      catch (error) { state.error = error.message || 'We could not start the Mobile Money prompt. Ask staff for help.'; }
+      try {
+        const lookup = isPickup ? { orderToken: created.orderToken } : { tableToken: token };
+        const payment = await command('initializePaystackMomo', { ...lookup, orderId: created.orderId, provider });
+        if (state.order?.orderId === created.orderId) state.order.paymentPromptText = payment.message || '';
+      } catch (error) {
+        state.error = error.message || 'We could not start the Mobile Money prompt. Ask staff for help.';
+      }
       await checkStatus().catch(() => {});
+      if (state.timer) clearInterval(state.timer);
       state.timer = setInterval(() => checkStatus().catch(() => {}), 6000);
       render();
     }
-  } catch (error) { state.busy = false; state.error = error.message || 'We could not send your order.'; render(); }
+  } catch (error) {
+    state.busy = false;
+    const code = String(error.code || '').replace('functions/', '');
+    if (['invalid-argument', 'permission-denied', 'not-found', 'failed-precondition'].includes(code)) {
+      state.pendingCheckout = null;
+    }
+    if (error.details?.reason === 'TABLE_SESSION_CLOSED') {
+      state.session = null;
+      localStorage.removeItem(diningSessionStorageKey);
+    }
+    state.error = state.pendingCheckout
+      ? 'We couldn’t confirm your order. Retry to check or resend the original order.'
+      : error.message || 'We could not send your order.';
+    render();
+  }
 });
 app.addEventListener('change', event => {
   if (event.target?.form?.matches('[data-table-bill-form]')) {
@@ -188,7 +254,12 @@ app.addEventListener('change', event => {
   }
   if (event.target?.name === 'mode' && event.target.form?.matches('[data-bill-split-form]')) { state.splitMode = event.target.value; render(); return; }
   if (event.target?.name === 'count' && event.target.form?.matches('[data-bill-split-form]')) { state.splitCount = Number(event.target.value); render(); return; }
-  if (event.target?.name === 'pickupMode') { state.pickupMode = event.target.value; render(); return; }
+  if (event.target?.name === 'pickupMode') {
+    state.pickupMode = event.target.value;
+    const slot = event.target.form?.elements.namedItem('slotId');
+    if (slot) slot.disabled = state.pickupMode !== 'SCHEDULED';
+    return;
+  }
   if (event.target?.name === 'slotId') { state.pickupSlotId = event.target.value; return; }
   if (event.target?.name !== 'paymentMethod') return;
   const form = event.target.form;
@@ -233,7 +304,7 @@ app.addEventListener('click', async event => {
   const category = event.target.closest('[data-category]');
   if (category) { state.category = category.dataset.category; render(); return; }
   const cart = event.target.closest('[data-cart]');
-  if (cart) { const id=cart.dataset.item, current=state.cart.get(id)||0; if(cart.dataset.cart==='plus')state.cart.set(id,Math.min(20,current+1));else if(current<=1)state.cart.delete(id);else state.cart.set(id,current-1);render();return; }
+  if (cart && !state.pendingCheckout) { const id=cart.dataset.item, current=state.cart.get(id)||0; if(cart.dataset.cart==='plus')state.cart.set(id,Math.min(20,current+1));else if(current<=1)state.cart.delete(id);else state.cart.set(id,current-1);render();return; }
   const request = event.target.closest('[data-request]');
   if (request) { state.requestBusy=true; render(); try { await command('submitGuestServiceRequest',{tableToken:token,guestSessionToken:state.session?.sessionToken,requestType:request.dataset.request}); state.error='Your request was sent to the restaurant team.'; } catch(error){state.error=error.message||'Request could not be sent.';} state.requestBusy=false;render();return; }
   const action = event.target.closest('[data-guest]')?.dataset.guest;
@@ -248,9 +319,9 @@ app.addEventListener('click', async event => {
   if (action==='open-split') {state.splitOpen=true;state.splitShares=null;state.splitMode='EQUAL';state.splitCount=2;state.copiedBillToken='';state.error='';render();}
   if (action==='close-split') {state.splitOpen=false;state.splitShares=null;state.error='';render();}
   if (action==='add-more') {state.order=null;state.cart.clear();state.error='';render();}
-  if (action==='switch-guest') {localStorage.removeItem(diningSessionStorageKey);state.session=null;state.order=null;state.cart.clear();state.error='';render();}
+  if (action==='switch-guest' && !state.pendingCheckout) {localStorage.removeItem(diningSessionStorageKey);state.session=null;state.order=null;state.cart.clear();state.error='';render();}
   if (action==='checkout') {state.checkoutOpen=true;state.error='';render();}
-  if (action==='close') {state.checkoutOpen=false;state.error='';render();}
+  if (action==='close') closeCheckout();
   if (action==='reload') {state.error='';render();loadMenu().catch(error=>{state.error=error.message;render();});}
   if (action==='check-status') {try{await checkStatus();}catch(error){state.error=error.message;render();}}
   if (action==='new-order') {if(state.timer)clearInterval(state.timer);state.timer=null;state.order=null;state.error='';render();}
